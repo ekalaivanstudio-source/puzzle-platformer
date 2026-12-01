@@ -396,6 +396,18 @@ public class PushBrick : MonoBehaviour
             allowed = Mathf.Min(allowed, hit.distance);
         }
 
+        // A one-way gate facing against the push stops the brick like a wall; one facing
+        // along it lets the brick straight through. Same footprint, same reach as the sweep
+        // above, so Push's grid snap lands the brick flush against the gate either way.
+        OneWayGate gate = OneWayGate.FirstBlocking(b.center, size, dir, m_PushDistance, out float gateDistance);
+        if (gate != null)
+        {
+            allowed = Mathf.Min(allowed, gateDistance);
+            // Flush against it (the sweep's shrink leaves a sliver, never a whole cell):
+            // the brick goes nowhere, so the gate shows it refused the shove.
+            if (gateDistance < k_GridUnit * 0.5f) gate.PlayRejected();
+        }
+
         return allowed;
     }
 

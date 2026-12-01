@@ -380,6 +380,15 @@ public class PlayerController : MonoBehaviour
     private readonly List<Collider2D> m_OverlapResults = new List<Collider2D>();
     private ContactFilter2D m_NoFilter;       // all layers, includes triggers (matches *All defaults)
     private ContactFilter2D m_InteractFilter; // m_InteractLayer only
+    private ContactFilter2D m_GroundFilter;   // WalkableMask, solid colliders only — the belt probe
+
+    // Cells a conveyor carry has already crossed this beat. Reused so a carry allocates
+    // nothing; see RideConveyors for why it exists.
+    private readonly HashSet<Vector2Int> m_ConveyorVisited = new HashSet<Vector2Int>();
+
+    // Backstop on how far one beat's conveyor carry can go. The visited-cell rule already
+    // ends every carry; this only guards against a level that somehow defeats it.
+    private const int k_MaxConveyorCells = 128;
 
     // --- Unity Lifecycle --------------------------------------------------------
 
@@ -428,6 +437,9 @@ public class PlayerController : MonoBehaviour
         m_NoFilter = ContactFilter2D.noFilter;
         m_InteractFilter = new ContactFilter2D { useTriggers = true };
         m_InteractFilter.SetLayerMask(m_InteractLayer);
+
+        m_GroundFilter = new ContactFilter2D { useTriggers = false };
+        m_GroundFilter.SetLayerMask(m_WalkableMask);
     }
 
     // The level's opening belongs to the entry door when the level has one: it fades the
@@ -489,6 +501,10 @@ public class PlayerController : MonoBehaviour
         // moving spike, or a platform carrying the player onto one, counts the same
         // whether or not a command sequence happens to be running.
         if (m_IsHazardable) CheckSpikeOverlap();
+
+        // Re-tested rather than folded into the line above: a spike death clears
+        // m_IsHazardable, and this must not start a second death on the same frame.
+        if (m_IsHazardable) CheckLiveFloor();
 
         // m_IsWinning keeps the footstep loop running for the walk into the doorway —
         // that walk happens after the turn was aborted, so m_IsGamePlaying is already
@@ -684,13 +700,17 @@ public class PlayerController : MonoBehaviour
     // transport, a lift ride. The commands the player queued behind the one that was
     // interrupted still belong to this turn, so they run on from wherever the ride left the
     // body; a ride that consumed the last command ends the turn instead.
+    //
+    // A ride that put the player down on a conveyor still owes that belt its end-of-beat carry,
+    // even when it consumed the last command — the loop runs that carry first and, with no
+    // commands left, ends the turn itself.
     private void ResumeSequenceOrEndTurn()
     {
         int resumeIndex = m_CurrentCommandIndex + 1;
-        if (resumeIndex < m_MaxTimeIndex)
+        if (resumeIndex < m_MaxTimeIndex || ConveyorUnderFeet() != null)
         {
             m_IsGamePlaying = true;
-            m_ExecutionCoroutine = StartCoroutine(ExecutionLoop(resumeIndex));
+            m_ExecutionCoroutine = StartCoroutine(ExecutionLoop(resumeIndex, rideConveyorsFirst: true));
         }
         else
         {
@@ -1082,8 +1102,15 @@ public class PlayerController : MonoBehaviour
     // --- Execution Loop ---------------------------------------------------------
 
     // Iterates through each beat slot, executing one command per beat.
-    private IEnumerator ExecutionLoop(int startIndex = 0)
+    // `rideConveyorsFirst` is for a loop picking a turn back up after something else owned the
+    // body (see ResumeSequenceOrEndTurn): the beat that ride spent ended wherever it put the
+    // player down, and a belt there gets its end-of-beat carry before the next command, exactly
+    // as it would after any other beat.
+    private IEnumerator ExecutionLoop(int startIndex = 0, bool rideConveyorsFirst = false)
     {
+        if (rideConveyorsFirst)
+            yield return RideConveyors();
+
         int i = startIndex;
         while (i < m_MaxTimeIndex && m_IsGamePlaying)
         {
@@ -1106,6 +1133,11 @@ public class PlayerController : MonoBehaviour
 
                 OnCommandFinished?.Invoke(i);
             }
+
+            // A belt under the player takes its turn now that the command has finished, and
+            // carries them off it before the next one starts. Ahead of the battery wait below
+            // so a socket the belt drops the player onto is waited for like any other.
+            yield return RideConveyors();
 
             // A move that ended on a battery socket has set something off: the charge is
             // travelling the pipe to the door, and the door is swinging open at the end of it.
@@ -1240,6 +1272,15 @@ public class PlayerController : MonoBehaviour
                 if (pushRoutine != null)
                     yield return pushRoutine;
 
+                break;
+            }
+
+            // A one-way gate facing the other way - stop exactly as at a wall, and let the gate
+            // show it turned the player away (IsCellBlocked below would stop them silently).
+            OneWayGate refusingGate = GateRefusingStep(sign);
+            if (refusingGate != null)
+            {
+                refusingGate.PlayRejected();
                 break;
             }
 
@@ -1444,6 +1485,115 @@ public class PlayerController : MonoBehaviour
         SnapToGrid();
     }
 
+    // --- Conveyor Belts ----------------------------------------------------------
+
+    // Carries the player along whatever ConveyorBelt they are standing on, one cell at a time,
+    // until they are off the belt. Run at the end of every beat (see ExecutionLoop), so it
+    // never cuts into a command's own motion and costs no command of its own.
+    //
+    // Each cell is the same step a walk takes — same blocked-cell check, same hop off a ledge,
+    // same fall afterwards — only paced by the belt instead of the walk and without turning the
+    // player to face along it: they are being carried, not walking. A brick in the way stops
+    // the carry rather than being shoved; belts move the player, not the world.
+    //
+    // The belt is looked up again after every cell, so a run that drops the player onto a
+    // second belt carries on along that one, whichever way it runs.
+    //
+    // Termination: a carry never visits a cell twice in one beat. Two belts facing each other
+    // would otherwise bounce the player between them forever; with the check the player just
+    // comes to rest on the second belt, pinned against the first. Carries also only ever go
+    // sideways or down, so this alone bounds the loop — k_MaxConveyorCells is a backstop.
+    private IEnumerator RideConveyors()
+    {
+        ConveyorBelt belt = ConveyorUnderFeet();
+        if (belt == null || !m_IsGamePlaying) yield break;
+
+        bool wasScripted = m_IsScriptedMotion;
+        m_IsScriptedMotion = true;
+
+        m_ConveyorVisited.Clear();
+        m_ConveyorVisited.Add(CellOf(m_Rigidbody.position));
+
+        for (int carried = 0; belt != null && carried < k_MaxConveyorCells && m_IsGamePlaying; carried++)
+        {
+            float sign = belt.DirectionSign;
+            Vector2 stepOffset = new Vector2(sign * GridWorld.CellSize, 0f);
+            Vector2 stepTarget = m_Rigidbody.position + stepOffset;
+
+            if (CheckPushBrick(sign) != null || IsCellBlocked(sign)) break;
+            if (!m_ConveyorVisited.Add(CellOf(stepTarget))) break;
+
+            // Carried off the end over a drop: the same small hop a walk takes off a ledge,
+            // so the player is flung off the belt rather than sliding into thin air.
+            bool stepsOffLedge = m_LedgeHopHeight > 0f && !IsGroundedAfterOffset(stepOffset);
+            if (stepsOffLedge)
+                yield return HopOverTime(stepTarget, m_LedgeHopHeight);
+            else
+                yield return MoveOverTime(stepTarget, belt.CellDuration);
+
+            if (!CheckIsGrounded())
+            {
+                yield return FallToGround(m_HopExitFallSpeed);
+                m_ConveyorVisited.Add(CellOf(m_Rigidbody.position));
+            }
+            m_HopExitFallSpeed = 0f;
+
+            SnapToGrid();
+            belt = ConveyorUnderFeet();
+        }
+
+        m_IsScriptedMotion = wasScripted;
+        SnapToGrid();
+    }
+
+    // The belt the player is standing on, or null. Asked with exactly CheckIsGrounded's
+    // footprint probe and layers, so "on a belt" can never disagree with "on the ground".
+    private ConveyorBelt ConveyorUnderFeet()
+    {
+        if (m_Collider == null || !m_Collider.enabled) return null;
+
+        Bounds b = m_Collider.bounds;
+        Vector2 size = new Vector2(b.size.x * k_ProbeShrink, k_GroundProbeThickness);
+        Vector2 centre = new Vector2(b.center.x, b.min.y - k_GroundProbeThickness * 0.5f);
+
+        int count = Physics2D.OverlapBox(centre, size, 0f, m_GroundFilter, m_OverlapResults);
+        for (int i = 0; i < count; i++)
+        {
+            ConveyorBelt belt = m_OverlapResults[i].GetComponentInParent<ConveyorBelt>();
+            if (belt != null && belt.isActiveAndEnabled) return belt;
+        }
+        return null;
+    }
+
+    private static Vector2Int CellOf(Vector2 position) =>
+        Vector2Int.RoundToInt(GridWorld.SnapToCell(position));
+
+    // --- Electrified Floors ------------------------------------------------------
+
+    // Kills the player while they stand on a live ElectrifiedFloor. Same depth and layers as
+    // CheckIsGrounded's footprint probe, so it only ever fires on a body that is on the
+    // ground — a jump over a live floor is safe. Unlike that probe it is a single point
+    // under the player's CENTRE rather than the full footprint: the floor cell that counts
+    // is the one the player is more than half-way onto, the same rule a spike's cell uses.
+    private void CheckLiveFloor()
+    {
+        if (m_Collider == null || !m_Collider.enabled) return;
+
+        Bounds b = m_Collider.bounds;
+        Vector2 underCentre = new Vector2(b.center.x, b.min.y - k_GroundProbeThickness * 0.5f);
+
+        int count = Physics2D.OverlapPoint(underCentre, m_GroundFilter, m_OverlapResults);
+        for (int i = 0; i < count; i++)
+        {
+            ElectrifiedFloor floor = m_OverlapResults[i].GetComponentInParent<ElectrifiedFloor>();
+            if (floor == null || !floor.isActiveAndEnabled || !floor.IsOn) continue;
+
+            AbortExecution();
+            StartCoroutine(DeathRoutine());
+            return;
+        }
+    }
+
     // --- Jump Logic --------------------------------------------------------------
 
     // Performs a jump with deterministic height and optional horizontal distance.
@@ -1566,6 +1716,13 @@ public class PlayerController : MonoBehaviour
                 // The vertical-only move is clear, so what blocked the diagonal was the
                 // horizontal component. Give up the forward run for the WHOLE remaining arc
                 // (see horizontalBlocked) and ride the curve up and back down this face.
+                // If a one-way gate was the face, it shows it turned the jump away.
+                if (!horizontalBlocked)
+                {
+                    OneWayGate gate = GateRefusingSweep(current, new Vector2(current.x + stepX, arcY));
+                    if (gate != null) gate.PlayRejected();
+                }
+
                 next = slide;
                 horizontalBlocked = true;
             }
@@ -1987,6 +2144,7 @@ public class PlayerController : MonoBehaviour
         if (other == null) return false;
         if (!other.CompareTag("Spike")) return false;
         if (other.TryGetComponent(out EnemyMovement _)) return false; // enemy, not a spike
+        if (other.TryGetComponent(out ToggleSpike toggle) && !toggle.IsOn) return false; // switched off
 
         Vector2 playerCell = GridWorld.SnapToCell(m_Rigidbody.position);
         Vector2 spikeCell = GridWorld.SnapToCell((Vector2)other.transform.position);
@@ -2079,9 +2237,14 @@ public class PlayerController : MonoBehaviour
     // walked straight through it. A cast crosses that face, which is where the geometry
     // actually is, and keeps working unchanged if the composite is ever rebuilt as solid
     // polygons instead.
+    //
+    // A OneWayGate that refuses this direction counts as solid here too — so the walk, the
+    // conveyor carry and anything else that asks this question all respect gates.
     private bool IsCellBlocked(float sign)
     {
         if (m_Collider == null || Mathf.Approximately(sign, 0f)) return false;
+
+        if (GateRefusingStep(sign) != null) return true;
 
         Bounds b = m_Collider.bounds;
 
@@ -2101,6 +2264,39 @@ public class PlayerController : MonoBehaviour
             distance, WalkableMask).collider != null;
     }
 
+    // The OneWayGate that refuses a one-cell step in `sign`, or null. The same box and reach
+    // as IsCellBlocked's wall sweep (see there for why each number is what it is), so a gate
+    // stops the player on exactly the cell a wall in the same place would.
+    private OneWayGate GateRefusingStep(float sign)
+    {
+        if (m_Collider == null || Mathf.Approximately(sign, 0f)) return null;
+
+        Bounds b = m_Collider.bounds;
+        Vector2 size = new Vector2(GridWorld.CellSize * 0.1f, b.size.y * 0.8f);
+        float distance = GridWorld.CellSize * 1.5f - size.x * 0.5f - 0.05f;
+
+        return OneWayGate.FirstBlocking(
+            b.center, size, new Vector2(Mathf.Sign(sign), 0f), distance, out _);
+    }
+
+    // The OneWayGate that refuses sweeping the body from `from` to `to`, or null. The same
+    // box as IsBodyBlockedBetween's wall sweep. A zero-length move refuses nothing: gates
+    // judge motion, not presence, so a body standing inside a gate is never "blocked" by it.
+    private OneWayGate GateRefusingSweep(Vector2 from, Vector2 to)
+    {
+        if (m_Collider == null) return null;
+
+        Vector2 delta = to - from;
+        float distance = delta.magnitude;
+        if (distance < Mathf.Epsilon) return null;
+
+        Bounds b = m_Collider.bounds;
+        Vector2 colliderOffset = (Vector2)b.center - m_Rigidbody.position;
+
+        return OneWayGate.FirstBlocking(
+            from + colliderOffset, b.size * k_ProbeShrink, delta / distance, distance, out _);
+    }
+
     // True when sweeping the body from `from` to `to` would cross something solid. Used by
     // the jump arc, which has no solver to stop it at a wall.
     //
@@ -2112,9 +2308,14 @@ public class PlayerController : MonoBehaviour
     // there was a 0.05-wide band just past every wall face where that happened. The body
     // crossed the face in one step and kept going, ending up a full cell deep in the wall.
     // A cast crosses the face, which is where the geometry actually is.
+    //
+    // A OneWayGate the move goes against counts as solid too, so a jump arc meets a refusing
+    // gate exactly as it meets a wall: it loses its forward run and rides up and down the face.
     private bool IsBodyBlockedBetween(Vector2 from, Vector2 to)
     {
         if (m_Collider == null) return false;
+
+        if (GateRefusingSweep(from, to) != null) return true;
 
         Bounds b = m_Collider.bounds;
         Vector2 colliderOffset = (Vector2)b.center - m_Rigidbody.position;
