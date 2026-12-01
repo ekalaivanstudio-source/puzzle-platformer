@@ -83,6 +83,8 @@ Bindings are defined in the Input Actions asset and routed through `DeviceInputP
 | `InvisibleLockPoint` | Hidden trigger that locks the player onto a scripted path, then ends the turn |
 | `EnemyMovement` | Two-point patrol enemy; defeatable with a death effect |
 | `MovingPlatform` | Generic ping-pong platform (vertical or horizontal) — preferred for new platforms |
+| `ConveyorBelt` | Belt that carries the player in a fixed direction. At the end of every beat, a player standing on it is carried cell by cell until off the belt or blocked; costs no command. Prefab built by **Tools → Conveyor Belt → Build Prefab** from the art in `Sprites/ConveyorBelt` |
+| `PressurePlate` | Floor-cell plate that is active **only while something rests on it** — the player or a `PushBrick` in the cell above. Pressing flips its target `ToggleSpike`s (and fires `OnPressed`); stepping off flips them back (`OnReleased`). Push a brick onto it to hold it down. Prefab built by **Tools → Pressure Plate → Build Prefab** from the Figma art in `Sprites/PressurePlate` |
 | `FloorMovement` / `FloorMovementLvl4` | Legacy vertical / horizontal moving platforms |
 | `SpriteSheetAnimator` | Frame-by-frame sprite animation for `SpriteRenderer` or UI `Image` |
 
