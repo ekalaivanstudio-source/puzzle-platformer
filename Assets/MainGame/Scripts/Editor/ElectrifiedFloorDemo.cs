@@ -28,6 +28,15 @@ using Object = UnityEngine.Object;
 ///      Right Right Left Left walks across the dead floor and back to the switch, safely.
 ///   3. Press E     — the SAME switch powers it back on; Right is deadly again.
 ///
+/// Tools > Electrified Floor > Record Mid-Run Demo records Recordings/ElectrifiedFloor_MidRun_Demo.mp4:
+/// E pressed WHILE the player is walking. For this take only, the switch is moved at runtime onto
+/// the walking path (x = -1, between spawn and the floor):
+///
+///   1. Queue Right Right and Play — unchecked, the first Right ends on the LIVE floor.
+///   2. As the player reaches the switch, press E: the run stops dead on the switch's cell, the
+///      floor goes dark and the rest of the queue is dropped.
+///   3. A fresh Right continues from the switch, straight across the dead floor.
+///
 /// "Press E" is the switch's own interact handler, invoked directly — the same code path the
 /// Player/Interact action reaches, minus the keyboard.
 ///
@@ -68,6 +77,13 @@ public static class ElectrifiedFloorDemo
     };
 
     private const string k_OutputName = "ElectrifiedFloor_Demo";
+    private const string k_MidRunOutputName = "ElectrifiedFloor_MidRun_Demo";
+
+    // Mid-run take: the switch sits on the walking path, one cell short of the floor's edge, so
+    // the Right from spawn (-3 -> 2) passes straight over it on its way onto the floor.
+    private static readonly Vector3 k_MidRunSwitchPosition = new Vector3(-1f, -3f, 0f);
+    private static readonly ActionTypeEnum[] k_RunPastSwitch = { ActionTypeEnum.Right, ActionTypeEnum.Right };
+    private static readonly ActionTypeEnum[] k_ContinueFromSwitch = { ActionTypeEnum.Right };
 
     // Pacing in GAME seconds (the recorder locks game time to its frame rate).
     private const float k_QueueSpacing = 0.35f;
@@ -79,6 +95,7 @@ public static class ElectrifiedFloorDemo
 
     private const string k_FlagKey = "ElectrifiedFloorDemo.Running";
     private const string k_RefreshHeldKey = "ElectrifiedFloorDemo.RefreshHeld";
+    private const string k_MidRunKey = "ElectrifiedFloorDemo.MidRun";
 
     // One step of the script: given the game time spent in it so far, returns true when done.
     private delegate bool Step(float stepTime);
@@ -179,7 +196,12 @@ public static class ElectrifiedFloorDemo
     // --- Recording --------------------------------------------------------------------
 
     [MenuItem("Tools/Electrified Floor/Record Demo", priority = 31)]
-    public static void RecordDemo()
+    public static void RecordDemo() => StartTake(midRun: false);
+
+    [MenuItem("Tools/Electrified Floor/Record Mid-Run Demo", priority = 32)]
+    public static void RecordMidRunDemo() => StartTake(midRun: true);
+
+    private static void StartTake(bool midRun)
     {
         if (EditorApplication.isPlaying)
         {
@@ -191,6 +213,7 @@ public static class ElectrifiedFloorDemo
 
         EditorSceneManager.OpenScene(k_SampleScene, OpenSceneMode.Single);
         SessionState.SetBool(k_FlagKey, true);
+        SessionState.SetBool(k_MidRunKey, midRun);
         if (!SessionState.GetBool(k_RefreshHeldKey, false))
         {
             AssetDatabase.DisallowAutoRefresh();
@@ -214,7 +237,7 @@ public static class ElectrifiedFloorDemo
     {
         s_StartedReal = EditorApplication.timeSinceStartup;
         s_StepIndex = -1;
-        s_Steps = BuildScript();
+        s_Steps = SessionState.GetBool(k_MidRunKey, false) ? BuildMidRunScript() : BuildScript();
 
         EditorApplication.update -= Tick;
         EditorApplication.update += Tick;
@@ -260,6 +283,32 @@ public static class ElectrifiedFloorDemo
         Hold(2.2f),
     };
 
+    // Mid-run take, top to bottom.
+    private static Step[] BuildMidRunScript() => new Step[]
+    {
+        Caption("PRESS E WHILE MOVING\nThe run stops on the switch"),
+        Hold(2.4f),
+
+        Caption("1) Queue Right, Right: the floor ahead is LIVE"),
+        Hold(0.8f),
+        QueueAndSubmit(k_RunPastSwitch),
+
+        Caption("2) Press E as the player passes the switch"),
+        PressWhenPlayerReachesSwitch(),
+        Hold(1.6f),
+        Caption("Stopped on the switch. Floor OFF. Queue cleared."),
+        Hold(2.0f),
+
+        Caption("3) New input carries on from the switch"),
+        Hold(0.6f),
+        QueueAndSubmit(k_ContinueFromSwitch),
+        WaitTurnEnd(),
+        WaitReady(),
+
+        Caption("E works mid-run:\nstop on the switch, flip, re-plan"),
+        Hold(2.4f),
+    };
+
     private static void OnTurnReset() => s_TurnEnded = true;
 
     private static void Tick()
@@ -285,6 +334,8 @@ public static class ElectrifiedFloorDemo
             s_Caption = cap != null ? cap.GetComponent<TMPro.TMP_Text>() : null;
             PlaceCaption(s_Caption);
             if (s_Switch == null || s_Floor == null) { Finish("switch or floor missing from scene"); return; }
+            if (SessionState.GetBool(k_MidRunKey, false))
+                s_Switch.transform.position = k_MidRunSwitchPosition;
 
             StartRecorder();
             Enter(0);
@@ -346,8 +397,7 @@ public static class ElectrifiedFloorDemo
     private static Step WaitTurnEnd() => t =>
     {
         if (!s_TurnEnded && t <= k_RunTimeout) return false;
-        Vector3 p = PlayerController.Instance != null ? PlayerController.Instance.transform.position : Vector3.zero;
-        Debug.Log($"[ElectrifiedFloorDemo] Turn over (timedOut={!s_TurnEnded}). Player at {p}, floor on: {s_Floor.IsOn}");
+        Debug.Log($"[ElectrifiedFloorDemo] Turn over (timedOut={!s_TurnEnded}). Player at {BodyPosition(PlayerController.Instance)}, floor on: {s_Floor.IsOn}");
         return true;
     };
 
@@ -371,6 +421,42 @@ public static class ElectrifiedFloorDemo
         Debug.Log($"[ElectrifiedFloorDemo] Pressed E. Floor on: {before} -> {s_Floor.IsOn}");
         return true;
     };
+
+    // Waits for the running player to walk onto the switch's cell, then presses E. Logs whether the
+    // run actually stopped there, so a broken take says so in the console instead of looking fine.
+    private static Step PressWhenPlayerReachesSwitch() => t =>
+    {
+        PlayerController player = PlayerController.Instance;
+        if (player == null) return true;
+
+        bool arrived = player.IsExecuting &&
+                       player.transform.position.x >= s_Switch.transform.position.x - 0.25f;
+        if (!arrived)
+        {
+            if (t <= k_RunTimeout && !s_TurnEnded) return false;
+            Debug.LogError("[ElectrifiedFloorDemo] Player never reached the switch mid-run.");
+            return true;
+        }
+
+        Vector2 at = BodyPosition(player);
+        Press()(0f);
+        Vector2 after = BodyPosition(player);
+        Debug.Log($"[ElectrifiedFloorDemo] Mid-run press at x={at.x:0.00}: stopped={!player.IsExecuting}, " +
+                  $"player now {after}, input enabled={DeviceInputProvider.Instance?.IsEnabled}, " +
+                  $"queue length={SequenceManager.Instance?.SequenceLength}, floor on={s_Floor.IsOn}");
+        return true;
+    };
+
+    // Where the player really is. Teleports (ResetAtCheckpoint, the turn-end return to spawn) write
+    // the Rigidbody2D, and with Physics2D.autoSyncTransforms off the Transform only catches up on
+    // the next physics step — so reading transform.position from this editor-update tick reports
+    // the old cell or the new one depending on which side of a step it lands.
+    private static Vector2 BodyPosition(PlayerController player)
+    {
+        if (player == null) return Vector2.zero;
+        Rigidbody2D body = player.GetComponent<Rigidbody2D>();
+        return body != null ? body.position : (Vector2)player.transform.position;
+    }
 
     private static bool LevelReady() =>
         SequenceManager.Instance != null && GameManager.Instance != null &&
@@ -404,7 +490,8 @@ public static class ElectrifiedFloorDemo
         movie.CaptureAlpha = false;
         movie.ImageInputSettings = new GameViewInputSettings { OutputWidth = 1920, OutputHeight = 1080 };
         movie.AudioInputSettings.PreserveAudio = true;
-        movie.OutputFile = Path.Combine(folder, k_OutputName);
+        movie.OutputFile = Path.Combine(folder,
+            SessionState.GetBool(k_MidRunKey, false) ? k_MidRunOutputName : k_OutputName);
 
         var settings = ScriptableObject.CreateInstance<RecorderControllerSettings>();
         settings.AddRecorderSettings(movie);

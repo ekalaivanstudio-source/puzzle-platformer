@@ -50,6 +50,11 @@ public class PlatformLever : MonoBehaviour
     private Collider2D m_Collider;
     private InputAction m_InteractAction;
     private bool m_PlayerInRange;
+
+    // The character standing in range — in a co-op level not necessarily the selected one.
+    private PlayerController m_PlayerInRangeController;
+    private PlayerController InRangePlayer =>
+        m_PlayerInRangeController != null ? m_PlayerInRangeController : PlayerController.Instance;
     private bool m_InControlMode;
     private bool m_LastShownOn;
     private bool m_VisualInitialized;
@@ -137,7 +142,7 @@ public class PlatformLever : MonoBehaviour
         {
             Collider2D h = m_OverlapResults[i];
             if (h.gameObject == gameObject) continue;
-            if (h.CompareTag(m_PlayerTag)) { inside = true; break; }
+            if (h.CompareTag(m_PlayerTag)) { inside = true; m_PlayerInRangeController = h.GetComponentInParent<PlayerController>(); break; }
         }
 
         if (inside == m_PlayerInRange) return;
@@ -172,8 +177,8 @@ public class PlatformLever : MonoBehaviour
 
         // Abort the run and drop any remaining queued inputs — leaving the player
         // exactly where they are (on the platform), not teleporting to the lever.
-        if (PlayerController.Instance != null)
-            PlayerController.Instance.ResetAtCheckpoint(PlayerController.Instance.transform.position);
+        if (InRangePlayer != null)
+            InRangePlayer.ResetAtCheckpoint(InRangePlayer.transform.position);
 
         // Lock normal input while the lever is engaged.
         DeviceInputProvider.Instance?.SetEnabled(false);

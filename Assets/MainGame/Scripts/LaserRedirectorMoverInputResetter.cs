@@ -52,6 +52,11 @@ public class LaserRedirectorMoverInputResetter : MonoBehaviour
     private Collider2D m_Collider;
     private InputAction m_InteractAction;
     private bool m_PlayerInRange;
+
+    // The character standing in range — in a co-op level not necessarily the selected one.
+    private PlayerController m_PlayerInRangeController;
+    private PlayerController InRangePlayer =>
+        m_PlayerInRangeController != null ? m_PlayerInRangeController : PlayerController.Instance;
     private bool m_InControlMode;
     private Vector3 m_InitialPosition;
 
@@ -136,7 +141,7 @@ public class LaserRedirectorMoverInputResetter : MonoBehaviour
         {
             Collider2D h = m_OverlapResults[i];
             if (h.gameObject == gameObject) continue;
-            if (h.CompareTag(m_PlayerTag)) { inside = true; break; }
+            if (h.CompareTag(m_PlayerTag)) { inside = true; m_PlayerInRangeController = h.GetComponentInParent<PlayerController>(); break; }
         }
 
         if (inside == m_PlayerInRange) return;
@@ -198,8 +203,8 @@ public class LaserRedirectorMoverInputResetter : MonoBehaviour
         Show(m_ControlUI, true);
 
         // Abort execution at the player's current position, clear sequence, fire OnTurnReset.
-        if (PlayerController.Instance != null)
-            PlayerController.Instance.ResetAtCheckpoint(transform.position);
+        if (InRangePlayer != null)
+            InRangePlayer.ResetAtCheckpoint(transform.position);
 
 
         // Lock normal input — arrow keys now control the redirector.

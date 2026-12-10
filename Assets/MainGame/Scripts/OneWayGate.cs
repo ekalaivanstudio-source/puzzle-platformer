@@ -282,9 +282,15 @@ public class OneWayGate : MonoBehaviour
     // than trigger-driven because the gate deliberately has no collider (see class docs).
     private void DetectPassage()
     {
-        PlayerController player = PlayerController.Instance;
-        bool inside = player != null && player.isActiveAndEnabled &&
-                      WorldRect.Contains((Vector2)player.transform.position);
+        // Any player character holds the flap open (co-op levels have more than one).
+        bool inside = false;
+        var players = PlayerController.All;
+        for (int i = 0; i < players.Count && !inside; i++)
+        {
+            PlayerController player = players[i];
+            inside = player != null && player.isActiveAndEnabled &&
+                     WorldRect.Contains((Vector2)player.transform.position);
+        }
 
         if (inside)
         {
