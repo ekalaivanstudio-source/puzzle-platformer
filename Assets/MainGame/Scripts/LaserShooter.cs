@@ -123,33 +123,31 @@ public class LaserShooter : MonoBehaviour
         CheckPlayerKill(origin, endPoint);
     }
 
+    // Every player character is tested — a co-op level has more than one in the beam's way.
     private void CheckPlayerKill(Vector2 shooterStart, Vector2 shooterEnd)
     {
-        if (PlayerController.Instance == null) return;
-        Bounds playerBounds = PlayerController.Instance.ColliderBounds;
-
-        // Check shooter's own segment.
-        if (SegmentHitsBounds(shooterStart, shooterEnd, playerBounds))
+        var players = PlayerController.All;
+        for (int p = 0; p < players.Count; p++)
         {
-            KillPlayer();
-            return;
-        }
-
-        // Check all redirector segments accumulated this frame.
-        foreach (var seg in LaserRedirector.ActiveSegments)
-        {
-            if (SegmentHitsBounds(seg.start, seg.end, playerBounds))
-            {
-                KillPlayer();
-                return;
-            }
+            PlayerController player = players[p];
+            if (player == null || !player.isActiveAndEnabled) continue;
+            if (BeamHits(player.ColliderBounds, shooterStart, shooterEnd))
+                player.OnLaserHit();
         }
     }
 
-    private static void KillPlayer()
+    private bool BeamHits(Bounds playerBounds, Vector2 shooterStart, Vector2 shooterEnd)
     {
-        if (PlayerController.Instance != null)
-            PlayerController.Instance.OnLaserHit();
+        // Check shooter's own segment.
+        if (SegmentHitsBounds(shooterStart, shooterEnd, playerBounds))
+            return true;
+
+        // Check all redirector segments accumulated this frame.
+        foreach (var seg in LaserRedirector.ActiveSegments)
+            if (SegmentHitsBounds(seg.start, seg.end, playerBounds))
+                return true;
+
+        return false;
     }
 
     // Returns true if the beam segment (a, b) passes within m_PlayerCheckRadius of

@@ -399,20 +399,19 @@ public class CannonLauncher : MonoBehaviour
     {
         if (m_HasFiredThisTurn) return;
 
-        PlayerController player = PlayerController.Instance;
-
-        // Only ever fires mid-turn. A cannon placed near a level's start cell would
-        // otherwise swallow the player the moment they were reset onto it, before the
-        // player had entered a single command.
-        if (player == null || !player.IsExecuting || player.IsRidingCannon) return;
-
         int count = Physics2D.OverlapCircle(CatchPoint, m_CatchRadius, m_NoFilter, m_OverlapResults);
 
         for (int i = 0; i < count; i++)
         {
             Collider2D hit = m_OverlapResults[i];
             if (hit == null || !hit.CompareTag("Player")) continue;
-            if (hit.GetComponentInParent<PlayerController>() != player) continue;
+
+            // Whichever character is in the barrel — co-op levels have more than one.
+            // Only ever fires mid-turn. A cannon placed near a level's start cell would
+            // otherwise swallow the player the moment they were reset onto it, before the
+            // player had entered a single command.
+            PlayerController player = hit.GetComponentInParent<PlayerController>();
+            if (player == null || !player.IsExecuting || player.IsRidingCannon) continue;
 
             m_HasFiredThisTurn = true;
 

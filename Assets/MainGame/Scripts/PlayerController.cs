@@ -17,7 +17,44 @@ using UnityEngine.SceneManagement;
 [RequireComponent(typeof(Rigidbody2D))]
 public class PlayerController : MonoBehaviour
 {
+    /// <summary>
+    /// The player character input is currently aimed at. In a single-character level this is
+    /// simply the player. In a co-op level (more than one PlayerController in the scene — see
+    /// <see cref="PlayerParty"/>) it is the SELECTED character, and it changes when the switch
+    /// key is pressed. Code that has to consider every character — hazards, gates, cannons —
+    /// should iterate <see cref="All"/> instead.
+    /// </summary>
     public static PlayerController Instance { get; private set; }
+
+    private static readonly List<PlayerController> s_All = new List<PlayerController>();
+
+    /// <summary>Every player character that has woken up in the loaded scene.</summary>
+    public static IReadOnlyList<PlayerController> All => s_All;
+
+    // Domain reload may be disabled in the editor; statics must not leak between play sessions.
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetStatics()
+    {
+        s_All.Clear();
+        Instance = null;
+    }
+
+    /// <summary>Called by <see cref="PlayerParty"/> when the selected character changes.</summary>
+    internal static void SetActiveCharacter(PlayerController player)
+    {
+        if (player != null && player.m_Rigidbody != null) Instance = player;
+    }
+
+    [Header("Co-op")]
+    [Tooltip("Order of this character in a co-op level: 0 is Player 1 (selected when the level " +
+             "starts), 1 is Player 2. Ignored in a level with a single character.")]
+    [SerializeField] private int m_PartySlot;
+
+    /// <summary>Authored co-op order. See <see cref="PlayerParty"/>.</summary>
+    public int PartySlot => m_PartySlot;
+
+    // Which SequenceManager queue this character executes. Always 0 outside co-op.
+    private int m_SequenceSlot;
 
     /// <summary>World-space bounds of the player's collider. Hazards (e.g. lasers)
     /// use this for hit tests so they measure against the whole body, not the
@@ -315,6 +352,18 @@ public class PlayerController : MonoBehaviour
     /// </summary>
     public bool IsExecuting => m_IsGamePlaying;
 
+    /// <summary>
+    /// True while a run is in progress AND a level interactable may cut it short with
+    /// <see cref="ResetAtCheckpoint"/> — the queued commands own the body and nothing else
+    /// does. False mid-death, on the way out through the door, through a portal, in a cannon
+    /// flight or while an external ride owns the player: those flows finish on their own, and
+    /// aborting under them would leave them half-done (the same list
+    /// <see cref="BeginExternalRide"/> refuses).
+    /// </summary>
+    public bool CanInterruptRun =>
+        m_IsGamePlaying && !m_IsDead && !m_IsWinning && !m_IsPortalAnimating
+        && !m_IsRidingCannon && !m_IsRidden;
+
     // True from the moment a cannon catches the player to the moment the flight puts them
     // back down. A second cannon cannot already reach a rider — the collider is off for the
     // length of the ride, so nothing overlaps it — but the flag says so outright rather than
@@ -394,8 +443,9 @@ public class PlayerController : MonoBehaviour
 
     private void Awake()
     {
-        if (Instance != null && Instance != this) { Destroy(gameObject); return; }
-        Instance = this;
+        // Not a singleton any more: a co-op level holds one PlayerController per character.
+        // The first to wake becomes Instance until PlayerParty selects Player 1 explicitly.
+        if (!s_All.Contains(this)) s_All.Add(this);
 
         m_Rigidbody = GetComponent<Rigidbody2D>();
         m_Collider = GetComponent<Collider2D>();
@@ -440,6 +490,18 @@ public class PlayerController : MonoBehaviour
 
         m_GroundFilter = new ContactFilter2D { useTriggers = false };
         m_GroundFilter.SetLayerMask(m_WalkableMask);
+
+        if (Instance == null) Instance = this;
+
+        // A character left disabled in the scene (entry-door levels) wakes only when the door
+        // delivers it, so the party re-applies its selection once it is a usable body.
+        PlayerParty.NotifyMemberAwake(this);
+    }
+
+    private void OnDestroy()
+    {
+        s_All.Remove(this);
+        if (Instance == this) Instance = s_All.Count > 0 ? s_All[0] : null;
     }
 
     // The level's opening belongs to the entry door when the level has one: it fades the
@@ -505,6 +567,10 @@ public class PlayerController : MonoBehaviour
         // Re-tested rather than folded into the line above: a spike death clears
         // m_IsHazardable, and this must not start a second death on the same frame.
         if (m_IsHazardable) CheckLiveFloor();
+
+        // Co-op: the footstep loop is one sound shared by every character, so the party mixes
+        // all of them (see PlayerParty.LateUpdate) instead of each one switching it on and off.
+        if (PlayerParty.Coop != null) return;
 
         // m_IsWinning keeps the footstep loop running for the walk into the doorway —
         // that walk happens after the turn was aborted, so m_IsGamePlaying is already
@@ -611,7 +677,13 @@ public class PlayerController : MonoBehaviour
             return;
         }
 
-        m_MaxTimeIndex = SequenceManager.Instance.SequenceLength;
+        // Each character runs its own queue. A character with nothing queued in a co-op run
+        // gets a zero-length loop: it stands where it is and reports finished at once.
+        PlayerParty party = PlayerParty.Coop;
+        m_SequenceSlot = party != null ? party.IndexOf(this) : 0;
+        m_MaxTimeIndex = party != null
+            ? SequenceManager.Instance.GetSequenceLength(m_SequenceSlot)
+            : SequenceManager.Instance.SequenceLength;
         m_IsGamePlaying = true;
         m_IsHazardable = true;
 
@@ -646,6 +718,12 @@ public class PlayerController : MonoBehaviour
         // fractional X here would put every later command half a cell out of step.
         m_Rigidbody.position = GridWorld.SnapToCell((Vector2)checkpointPosition);
         m_PassiveFallSpeed = 0f;
+
+        // Co-op: the run belongs to the whole team, and StopExecution below clears every
+        // character's queue — so the others stop where they stand too, rather than playing
+        // out empty beats and then dragging everyone back to spawn.
+        PlayerParty.Coop?.HaltOthersInPlace(this);
+
         GameManager.Instance?.StopExecution();
     }
 
@@ -1114,12 +1192,31 @@ public class PlayerController : MonoBehaviour
         int i = startIndex;
         while (i < m_MaxTimeIndex && m_IsGamePlaying)
         {
+            // Co-op lockstep: every character starts beat i together. Commands do not all take
+            // exactly the same time (a wait beat is shorter than a walk with its landing), and
+            // a puzzle where one robot holds a plate while the other crosses depends on beat 3
+            // of one queue happening alongside beat 3 of the other.
+            PlayerParty party = PlayerParty.Coop;
+            if (party != null)
+            {
+                party.ReportBeat(this, i);
+                while (m_IsGamePlaying && !party.IsBeatOpen(this, i))
+                    yield return null;
+                if (!m_IsGamePlaying) break;
+            }
+
             m_CurrentCommandIndex = i;
-            ActionTypeEnum? action = SequenceManager.Instance.GetActionAt(i);
+            ActionTypeEnum? action = PlayerParty.Coop != null
+                ? SequenceManager.Instance.GetActionAt(m_SequenceSlot, i)
+                : SequenceManager.Instance.GetActionAt(i);
+
+            // The slot-progress UI draws the selected character's queue, so only that
+            // character reports its beats to it. Always true outside co-op.
+            bool reportsToUi = Instance == this;
 
             if (action != null)
             {
-                OnCommandStarted?.Invoke(i);
+                if (reportsToUi) OnCommandStarted?.Invoke(i);
 
                 switch (action.Value)
                 {
@@ -1131,7 +1228,7 @@ public class PlayerController : MonoBehaviour
                     case ActionTypeEnum.Interact: yield return InteractCommand(); break;
                 }
 
-                OnCommandFinished?.Invoke(i);
+                if (reportsToUi) OnCommandFinished?.Invoke(i);
             }
 
             // A belt under the player takes its turn now that the command has finished, and
@@ -1844,6 +1941,18 @@ public class PlayerController : MonoBehaviour
         // then pop out of existence the moment the spin began.
         HideForArrival();
 
+        // Co-op: the fade and the level build happen once, run by Player 1. Every other
+        // character waits for them and then spins in a little after the one before it.
+        PlayerParty party = PlayerParty.Coop;
+        if (party != null && !party.IsLeader(this))
+        {
+            while (!party.IntroBuilt) yield return null;
+            float stagger = party.ArrivalStagger * party.IndexOf(this);
+            if (stagger > 0f) yield return new WaitForSecondsRealtime(stagger);
+            yield return ArriveRoutine(m_StartPosition);
+            yield break;
+        }
+
         if (UIManager.Instance != null)
             yield return UIManager.Instance.FadeRoutine(1f, 0f);
 
@@ -1852,6 +1961,8 @@ public class PlayerController : MonoBehaviour
         // the same beat for a level that has none.
         if (LevelBuildDirector.Instance != null)
             yield return LevelBuildDirector.Instance.BuildRoutine();
+
+        party?.MarkIntroBuilt();
 
         yield return ArriveRoutine(m_StartPosition);
     }
@@ -1908,7 +2019,23 @@ public class PlayerController : MonoBehaviour
         yield return MoveFromEntryDoorRoutine(m_StartPosition, m_PortalDuration);
         yield return spin;
 
-        DeviceInputProvider.Instance?.SetEnabled(true);
+        // Co-op: the last character to finish arriving hands input back, not the first.
+        if (!AnyOtherCharacterArriving())
+            DeviceInputProvider.Instance?.SetEnabled(true);
+    }
+
+    // True while another character is still hidden for, or spinning through, its own arrival.
+    // Always false in a single-character level.
+    private bool AnyOtherCharacterArriving()
+    {
+        for (int i = 0; i < s_All.Count; i++)
+        {
+            PlayerController other = s_All[i];
+            if (other != this && other != null && other.isActiveAndEnabled &&
+                other.m_IsPortalAnimating && !other.m_IsWinning)
+                return true;
+        }
+        return false;
     }
 
     // Takes the player off the screen and out of play for the wait before their arrival.
@@ -2411,6 +2538,16 @@ public class PlayerController : MonoBehaviour
     {
         m_IsGamePlaying = false;
         m_IsWalking = false;
+
+        // Co-op: this character's queue has run out, but the turn ends only when every
+        // character's has. It waits where it stands; the party runs the reset for the team.
+        PlayerParty party = PlayerParty.Coop;
+        if (party != null)
+        {
+            party.NotifyRunFinished(this);
+            return;
+        }
+
         m_EndTurnCoroutine = StartCoroutine(WaitForEndStuff());
     }
 
@@ -2556,6 +2693,97 @@ public class PlayerController : MonoBehaviour
         DeviceInputProvider.Instance?.SetEnabled(true);
     }
 
+    // --- Co-op team hooks (driven by PlayerParty) ------------------------------------
+
+    /// <summary>True from a hazard killing this character until the level puts it back.</summary>
+    public bool IsDead => m_IsDead;
+
+    /// <summary>True once this character has touched the open exit door.</summary>
+    public bool IsWinning => m_IsWinning;
+
+    /// <summary>True while hidden for, or spinning through, an arrival or an exit.</summary>
+    public bool IsPortalAnimating => m_IsPortalAnimating;
+
+    /// <summary>True while this character's feet are stepping along the ground.</summary>
+    public bool IsFootstepping =>
+        (m_IsGamePlaying || m_IsWinning) && m_IsWalking && !m_IsAirborne && !m_IsDead;
+
+    /// <summary>
+    /// Stops this character's run where it stands without ending the turn — used when a
+    /// team-mate aborts the run at a checkpoint (lever, laser controller, switch).
+    /// </summary>
+    internal void HaltInPlace()
+    {
+        if (m_IsDead || m_IsWinning) return;
+        AbortExecution();
+    }
+
+    /// <summary>
+    /// Freezes this character for a team reset that another character's death has started:
+    /// its run stops, and hazards leave it alone until the reset puts it back at spawn.
+    /// </summary>
+    internal void FreezeForTeamReset()
+    {
+        if (!m_IsWinning) AbortExecution();
+        m_IsHazardable = false;
+    }
+
+    /// <summary>
+    /// Puts this character back on its start cell as a normal, live body — whatever it was
+    /// doing: standing, dead (body hidden), or already through the exit door. Used by both
+    /// team resets (a death, or a turn that ended without the whole team getting out).
+    /// </summary>
+    internal void RestoreAtSpawn()
+    {
+        AbortExecution();
+
+        m_Rigidbody.position = m_StartPosition;
+        m_PassiveFallSpeed = 0f;
+        m_PassiveFallDistance = 0f;
+        m_IsPushing = false;
+        m_IsGroundPounding = false;
+        m_IsScriptedMotion = false;
+        m_IsRidingCannon = false;
+        m_IsRidden = false;
+        m_RideInterruptedTurn = false;
+        m_IsWinning = false;
+        m_IsPortalAnimating = false;
+        m_IsDead = false;
+        m_IsHazardable = true;
+
+        transform.localScale = m_OriginalScale;
+        transform.rotation = Quaternion.identity;
+        if (m_Collider != null) m_Collider.enabled = true;
+        if (m_SpriteRenderer != null) m_SpriteRenderer.enabled = true;
+        m_Animator?.Play(PlayerAnimState.Idle);
+    }
+
+    /// <summary>Shrinks this character away to wait for the entry door to deliver it.</summary>
+    internal void HideForTeamArrival() => HideForArrival();
+
+    /// <summary>
+    /// First half of a co-op turn reset for one character: leaves a stop marker where the
+    /// run ran out, spins out of the level (when there is an entry door to come back through)
+    /// and is put back on the start cell, hidden if the door is going to deliver it.
+    /// </summary>
+    internal IEnumerator LeaveForTeamResetRoutine(LevelEntryDoor entryDoor)
+    {
+        // Already out through the exit door (or blown apart): nothing left standing to mark.
+        bool standingInLevel = !m_IsWinning && !m_IsDead;
+
+        if (standingInLevel && !m_IsAirborne)
+            AttemptGhostService.Instance?.RecordStop(m_SpriteRenderer, m_StartPosition);
+
+        if (standingInLevel && entryDoor != null)
+        {
+            SpawnParticleEffect(m_DoorEnterEffect, m_Rigidbody.position, m_DoorEnterEffectScale);
+            yield return PlayExitPortalRoutine();
+        }
+
+        RestoreAtSpawn();
+        if (entryDoor != null) HideForArrival();
+    }
+
     // --- Collision ---------------------------------------------------------------
 
     private void OnTriggerEnter2D(Collider2D other)
@@ -2593,7 +2821,103 @@ public class PlayerController : MonoBehaviour
 
     private IEnumerator WinRoutine(Collider2D door)
     {
-        // Immediately persist level completion and next unlock on win
+        // Co-op: one character through the door is not yet a win — PlayerParty decides when
+        // the team has got out, and runs the level's outro then.
+        PlayerParty party = PlayerParty.Coop;
+        if (party != null)
+        {
+            yield return TeamMemberExitRoutine(door, party);
+            yield break;
+        }
+
+        SaveLevelCompletion();
+
+        // The level is won — don't let a hazard kill the player during the entry or
+        // the fade out.
+        m_IsHazardable = false;
+
+        // The record of the failed attempts goes with the level: the ghosts are cleared on
+        // the touch that wins it, so the door animation plays over a clean level rather
+        // than over a crowd of everything that didn't work.
+        AttemptGhostService.ClearAll();
+
+        m_WinFeel.Play(transform.position);
+
+        // The door interrupts whatever was running outright: the command in flight is
+        // dropped where it stands, mid-arc if need be, and the portal takes over from that
+        // exact spot. Also cancels a pending end-of-turn reset, which would otherwise yank
+        // the player back to spawn in the middle of the win.
+        AbortExecution();
+
+        AudioManager.Instance?.SetWalking(false);
+        AudioManager.Instance?.PlayWin();
+
+        yield return EnterExitDoorRoutine(door);
+
+        yield return LevelOutroRoutine(door);
+    }
+
+    // Co-op: this character walks into the open exit door and waits inside it for the rest of
+    // the team. The party is told only once it is fully inside, so a turn reset can never
+    // start while it is still part-way through the doorway.
+    private IEnumerator TeamMemberExitRoutine(Collider2D door, PlayerParty party)
+    {
+        m_IsHazardable = false;
+        m_WinFeel.Play(transform.position);
+        AbortExecution();
+
+        yield return EnterExitDoorRoutine(door);
+
+        party.NotifyExited(this, door);
+    }
+
+    /// <summary>
+    /// The end of a won level, once the whole team is through the door: records the
+    /// completion and plays the outro. Run by <see cref="PlayerParty"/> on the last character in.
+    /// </summary>
+    internal IEnumerator TeamWinRoutine(Collider2D door)
+    {
+        SaveLevelCompletion();
+        AttemptGhostService.ClearAll();
+        AudioManager.Instance?.SetWalking(false);
+        AudioManager.Instance?.PlayWin();
+        yield return LevelOutroRoutine(door);
+    }
+
+    // Spin and travel into the exit doorway, the effect burst there, and the body parked on the
+    // door's interaction point for the rest of the level.
+    private IEnumerator EnterExitDoorRoutine(Collider2D door)
+    {
+        // Spin and travel TOGETHER, rather than walking in and then spinning on the spot.
+        // The exit portal animation owns the spin and the shrink; the travel underneath it
+        // only moves the body, at the pace the player walks — the two are no longer fitted
+        // to a shared duration, so whichever finishes first simply waits for the other.
+        // Both are awaited, so the outro below starts only once the player is standing on
+        // the interaction point AND fully spun out.
+        Coroutine spin = StartCoroutine(PlayExitPortalRoutine());
+        yield return TravelToDoorInteractionPoint(door);
+        yield return spin;
+
+        // The player is now inside the door — on its interaction point and spun down to
+        // nothing. The burst goes off there, punctuating the moment they vanish. Spawned
+        // from the resolved point rather than the body's position, so a travel that hit its
+        // timeout still puts the effect in the doorway where it belongs.
+        SpawnParticleEffect(
+            m_DoorEnterEffect, ResolveDoorInteractionPoint(door), m_DoorEnterEffectScale);
+
+        // Parks the body for the rest of the outro. The portal hands the motion flags back
+        // when it finishes — correct for the spawn spin, which returns the player to normal
+        // play — but here the player has just been deposited on the door's interaction
+        // point, and a doorway point is usually in mid-air. Handed back, the passive settle
+        // in FixedUpdate immediately starts dropping them: invisible at zero scale, but the
+        // camera follows the player and would sink with them through the doctor reaction and
+        // the fade. Never restored, because the scene is on its way out behind this.
+        m_IsScriptedMotion = true;
+    }
+
+    // Immediately persist level completion and next unlock on win.
+    private static void SaveLevelCompletion()
+    {
         int currentLevelIndex = (LevelContext.Instance != null && LevelContext.Instance.CurrentLevel > 0)
             ? LevelContext.Instance.CurrentLevel
             : UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
@@ -2621,53 +2945,11 @@ public class PlayerController : MonoBehaviour
 
         if (ModernLevelSelection.LevelManager.Instance != null)
             ModernLevelSelection.LevelManager.Instance.CompleteLevel(currentLevelIndex, 0);
+    }
 
-        // The level is won — don't let a hazard kill the player during the entry or
-        // the fade out.
-        m_IsHazardable = false;
-
-        // The record of the failed attempts goes with the level: the ghosts are cleared on
-        // the touch that wins it, so the door animation plays over a clean level rather
-        // than over a crowd of everything that didn't work.
-        AttemptGhostService.ClearAll();
-
-        m_WinFeel.Play(transform.position);
-
-        // The door interrupts whatever was running outright: the command in flight is
-        // dropped where it stands, mid-arc if need be, and the portal takes over from that
-        // exact spot. Also cancels a pending end-of-turn reset, which would otherwise yank
-        // the player back to spawn in the middle of the win.
-        AbortExecution();
-
-        AudioManager.Instance?.SetWalking(false);
-        AudioManager.Instance?.PlayWin();
-
-        // Spin and travel TOGETHER, rather than walking in and then spinning on the spot.
-        // The exit portal animation owns the spin and the shrink; the travel underneath it
-        // only moves the body, at the pace the player walks — the two are no longer fitted
-        // to a shared duration, so whichever finishes first simply waits for the other.
-        // Both are awaited, so the outro below starts only once the player is standing on
-        // the interaction point AND fully spun out.
-        Coroutine spin = StartCoroutine(PlayExitPortalRoutine());
-        yield return TravelToDoorInteractionPoint(door);
-        yield return spin;
-
-        // The player is now inside the door — on its interaction point and spun down to
-        // nothing. The burst goes off there, punctuating the moment they vanish. Spawned
-        // from the resolved point rather than the body's position, so a travel that hit its
-        // timeout still puts the effect in the doorway where it belongs.
-        SpawnParticleEffect(
-            m_DoorEnterEffect, ResolveDoorInteractionPoint(door), m_DoorEnterEffectScale);
-
-        // Parks the body for the rest of the outro. The portal hands the motion flags back
-        // when it finishes — correct for the spawn spin, which returns the player to normal
-        // play — but here the player has just been deposited on the door's interaction
-        // point, and a doorway point is usually in mid-air. Handed back, the passive settle
-        // in FixedUpdate immediately starts dropping them: invisible at zero scale, but the
-        // camera follows the player and would sink with them through the doctor reaction and
-        // the fade. Never restored, because the scene is on its way out behind this.
-        m_IsScriptedMotion = true;
-
+    // The level's exit, once the player (or, in co-op, the whole team) is inside the door.
+    private IEnumerator LevelOutroRoutine(Collider2D door)
+    {
         // The door shuts behind them. Awaited rather than fired and forgotten, so the doctor's
         // reaction and the fade play over a closed doorway instead of starting while it is
         // still swinging shut. The door owns the animation and its doorway effect; all this
@@ -2775,6 +3057,13 @@ public class PlayerController : MonoBehaviour
         // fire again on the following frame and start a second death routine.
         m_IsHazardable = false;
 
+        // Co-op: one death resets the whole team. The first character to die claims the
+        // reset and freezes everyone else on the spot; a second death in the same moment (or
+        // one during a reset already under way) only plays its explosion — the claimed reset
+        // brings that body back along with the rest.
+        PlayerParty party = PlayerParty.Coop;
+        bool ownsReset = party == null || party.ClaimTeamReset(this);
+
         AudioManager.Instance?.SetWalking(false);
         AudioManager.Instance?.PlayDeath();
 
@@ -2805,6 +3094,9 @@ public class PlayerController : MonoBehaviour
         // 1.1s, and the spawner destroys the whole effect at the end of them.
         AttemptGhostService.Instance?.RecordBlast(debris, m_SpriteRenderer);
 
+        // Co-op: a team-mate's death already owns the reset, and will put this body back.
+        if (!ownsReset) yield break;
+
         // Count this death toward the combined failure tally — the doctor gloats on
         // every Nth failure. Awaited so the restart waits for the full reaction.
         if (EvilDoctorAnimationController.Instance != null)
@@ -2819,23 +3111,33 @@ public class PlayerController : MonoBehaviour
         Time.fixedDeltaTime = 0.02f;
 
         GameManager.Instance?.SoftResetLevel();
-        m_Rigidbody.position = m_StartPosition;
-        m_PassiveFallSpeed = 0f;
-        m_PassiveFallDistance = 0f;
-        m_IsPushing = false;
-        m_IsGroundPounding = false;
-        transform.localScale = m_OriginalScale;   // restore spawn facing
 
-        // Death done — put the body back on screen and hand it to the normal
-        // idle/run/jump animation. Both happen behind the black fade.
-        m_IsDead = false;
-        if (m_SpriteRenderer != null) m_SpriteRenderer.enabled = true;
-        m_Animator?.Play(PlayerAnimState.Idle);
+        if (party != null)
+        {
+            // Co-op: every character goes back to its own start cell, live and visible —
+            // the one that died, any frozen team-mates, and any already through the exit.
+            party.RestoreAllAtSpawn();
+        }
+        else
+        {
+            m_Rigidbody.position = m_StartPosition;
+            m_PassiveFallSpeed = 0f;
+            m_PassiveFallDistance = 0f;
+            m_IsPushing = false;
+            m_IsGroundPounding = false;
+            transform.localScale = m_OriginalScale;   // restore spawn facing
 
-        // A normal body again, back at spawn — hazards apply once more. (If spawn itself
-        // sits in a beam this kills again immediately, which is the honest answer: the
-        // level would be unplayable and should be fixed there, not masked here.)
-        m_IsHazardable = true;
+            // Death done — put the body back on screen and hand it to the normal
+            // idle/run/jump animation. Both happen behind the black fade.
+            m_IsDead = false;
+            if (m_SpriteRenderer != null) m_SpriteRenderer.enabled = true;
+            m_Animator?.Play(PlayerAnimState.Idle);
+
+            // A normal body again, back at spawn — hazards apply once more. (If spawn itself
+            // sits in a beam this kills again immediately, which is the honest answer: the
+            // level would be unplayable and should be fixed there, not masked here.)
+            m_IsHazardable = true;
+        }
 
         // A respawn is an arrival, so the level's entry door does it: the doorway comes back
         // up out of the floor, opens, and hands the player out onto their start cell exactly
@@ -2843,18 +3145,25 @@ public class PlayerController : MonoBehaviour
         // up empty, or the body would be standing on the start cell in full view and then pop
         // out of existence the moment the doorway opened.
         LevelEntryDoor entryDoor = ResolveEntryDoor();
-        if (entryDoor != null) HideForArrival();
+        if (entryDoor != null)
+        {
+            if (party != null) party.HideAllForArrival();
+            else HideForArrival();
+        }
 
         if (UIManager.Instance != null)
             yield return StartCoroutine(UIManager.Instance.FadeRoutine(1f, 0f));
 
         // Awaited: the level is not the player's again until they are out of the doorway and
         // standing at full size. A level with no entry door keeps the old behaviour — the body
-        // is simply back on its start cell when the fade lifts.
+        // is simply back on its start cell when the fade lifts. (In co-op the door delivers
+        // the whole team.)
         if (entryDoor != null)
             yield return ArriveThroughDoorRoutine(entryDoor);
         else
             DeviceInputProvider.Instance?.SetEnabled(true);
+
+        party?.EndTeamReset();
     }
 
     // The level's entry door, found once and kept. Scene-scoped and inactive-inclusive, like

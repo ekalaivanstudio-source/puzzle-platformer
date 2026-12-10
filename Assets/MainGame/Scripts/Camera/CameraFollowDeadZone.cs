@@ -72,16 +72,23 @@ public class CameraFollowDeadZone : MonoBehaviour
 
     private void LateUpdate()
     {
-        if (target == null || targetCamera == null)
+        if (targetCamera == null)
             return;
+
+        // Co-op: follow the selected character while sequences are entered and the middle of
+        // the team while a run plays out. A single-character level follows its player as before.
+        PlayerParty party = PlayerParty.Coop;
+        if (party == null && target == null)
+            return;
+        Vector3 focus = party != null ? party.CameraFocus : target.position;
 
         Vector3 camPos = targetCamera.transform.position;
 
         float targetX = camPos.x;
         float targetY = camPos.y;
 
-        float deltaX = (target.position.x + offset.x) - camPos.x;
-        float deltaY = (target.position.y + offset.y) - camPos.y;
+        float deltaX = (focus.x + offset.x) - camPos.x;
+        float deltaY = (focus.y + offset.y) - camPos.y;
 
         if (followX && Mathf.Abs(deltaX) > deadZoneX)
         {

@@ -38,14 +38,26 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
     };
 
 
-    private readonly List<ActionTypeEnum> m_Sequence = new List<ActionTypeEnum>();
+    // One queue per character. A single-character level only ever has slot 0, so everything
+    // below behaves exactly as it did with one list. In a co-op level (see PlayerParty) each
+    // character owns a slot, and every public member that takes no slot argument — Sequence,
+    // AddAction, RemoveLastAction, ClearSequence, IsFull, ... — works on the ACTIVE slot, the
+    // character currently selected with the switch key. The UI therefore always shows and
+    // edits the selected character's queue without knowing that there is more than one.
+    private readonly List<List<ActionTypeEnum>> m_Slots =
+        new List<List<ActionTypeEnum>> { new List<ActionTypeEnum>() };
+    private readonly List<List<ActionTypeEnum>> m_PreviousSlots =
+        new List<List<ActionTypeEnum>> { new List<ActionTypeEnum>() };
+    private int m_ActiveSlot;
+
+    private List<ActionTypeEnum> m_Sequence => m_Slots[m_ActiveSlot];
 
     // Optional correct sequence â€” when set, CanExecute also requires an exact match.
     private ActionTypeEnum[] m_CorrectSequence;
 
     // The sequence submitted on the turn that has most recently ended. Survives the clear
     // below so the player can still see what they tried while entering their next attempt.
-    private readonly List<ActionTypeEnum> m_PreviousSequence = new List<ActionTypeEnum>();
+    private List<ActionTypeEnum> m_PreviousSequence => m_PreviousSlots[m_ActiveSlot];
 
     /// <summary>Read-only view of the current queued command sequence.</summary>
     public IReadOnlyList<ActionTypeEnum> Sequence => m_Sequence;
@@ -61,15 +73,87 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
     // â”€â”€â”€ ISequenceSource â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     public int SequenceLength => m_Sequence.Count;
-    public bool CanExecute => m_RequireFullSequence
-        ? (IsFull && IsSequenceCorrect())
-        : !IsEmpty;
+
+    // Co-op: Submit runs every character at once, so it is allowed as soon as ANY character has
+    // something queued (a character with an empty queue simply stands still for the run). With
+    // Require Full Sequence on, every character that has a queue must have filled it. The
+    // level's correct-sequence check describes one character's solution and is not applied.
+    public bool CanExecute
+    {
+        get
+        {
+            if (!IsMultiSlot)
+                return m_RequireFullSequence ? (IsFull && IsSequenceCorrect()) : !IsEmpty;
+
+            bool any = false;
+            foreach (List<ActionTypeEnum> slot in m_Slots)
+            {
+                if (slot.Count == 0) continue;
+                if (m_RequireFullSequence && slot.Count < m_MaxSequenceLength) return false;
+                any = true;
+            }
+            return any;
+        }
+    }
 
     public ActionTypeEnum? GetActionAt(int index)
     {
         if (index < 0 || index >= m_Sequence.Count) return null;
         return m_Sequence[index];
     }
+
+    // ─── Per-character slots (co-op) ─────────────────────────────────────────
+
+    /// <summary>True once more than one character has a queue — i.e. in a co-op level.</summary>
+    public bool IsMultiSlot => m_Slots.Count > 1;
+
+    /// <summary>Number of character queues.</summary>
+    public int SlotCount => m_Slots.Count;
+
+    /// <summary>The queue that the input, the UI and every slot-less member act on.</summary>
+    public int ActiveSlot => m_ActiveSlot;
+
+    /// <summary>Makes sure there is one queue per character. Called by <see cref="PlayerParty"/>.</summary>
+    public void EnsureSlots(int count)
+    {
+        while (m_Slots.Count < count)
+        {
+            m_Slots.Add(new List<ActionTypeEnum>());
+            m_PreviousSlots.Add(new List<ActionTypeEnum>());
+        }
+    }
+
+    /// <summary>
+    /// Selects which character's queue the input edits and the UI shows. Raises both change
+    /// events so every sequence display redraws for the newly selected character.
+    /// </summary>
+    public void SetActiveSlot(int slot)
+    {
+        if (slot < 0) slot = 0;
+        EnsureSlots(slot + 1);
+        if (slot == m_ActiveSlot) return;
+
+        m_ActiveSlot = slot;
+        OnSequenceChanged?.Invoke();
+        OnPreviousSequenceChanged?.Invoke();
+    }
+
+    /// <summary>Number of actions queued for one character.</summary>
+    public int GetSequenceLength(int slot) =>
+        slot >= 0 && slot < m_Slots.Count ? m_Slots[slot].Count : 0;
+
+    /// <summary>The action one character has queued at <paramref name="index"/>, or null.</summary>
+    public ActionTypeEnum? GetActionAt(int slot, int index)
+    {
+        if (slot < 0 || slot >= m_Slots.Count) return null;
+        List<ActionTypeEnum> list = m_Slots[slot];
+        if (index < 0 || index >= list.Count) return null;
+        return list[index];
+    }
+
+    /// <summary>Read-only view of one character's queue.</summary>
+    public IReadOnlyList<ActionTypeEnum> GetSequence(int slot) =>
+        slot >= 0 && slot < m_Slots.Count ? m_Slots[slot] : null;
 
     // â”€â”€â”€ Properties â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -191,8 +275,25 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
     /// </summary>
     public void OnTurnEnded()
     {
-        RecordAttempt();
-        ClearSequence();
+        if (!IsMultiSlot)
+        {
+            RecordAttempt();
+            ClearSequence();
+            return;
+        }
+
+        // Co-op: the turn belonged to every character, so every queue is recorded and cleared.
+        bool recorded = false, cleared = false;
+        for (int i = 0; i < m_Slots.Count; i++)
+        {
+            if (m_Slots[i].Count == 0) continue;
+            m_PreviousSlots[i].Clear();
+            m_PreviousSlots[i].AddRange(m_Slots[i]);
+            m_Slots[i].Clear();
+            recorded = cleared = true;
+        }
+        if (recorded) OnPreviousSequenceChanged?.Invoke();
+        if (cleared) OnSequenceChanged?.Invoke();
     }
 
     // Snapshots the queue as the player's previous attempt, just before it is cleared.

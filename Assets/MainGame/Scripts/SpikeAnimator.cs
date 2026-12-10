@@ -168,11 +168,17 @@ public class SpikeAnimator : MonoBehaviour
         // spike keeps cycling however close they happen to be standing.
         if (!m_IsRunning) return false;
 
-        PlayerController player = PlayerController.Instance;
-        if (player == null) return false;
+        // Any player character counts (co-op levels have more than one).
+        var players = PlayerController.All;
+        for (int i = 0; i < players.Count; i++)
+        {
+            PlayerController player = players[i];
+            if (player == null || !player.isActiveAndEnabled) continue;
 
-        Vector2 offset = (Vector2)player.transform.position - (Vector2)transform.position;
-        return offset.sqrMagnitude <= m_AlertRadius * m_AlertRadius;
+            Vector2 offset = (Vector2)player.transform.position - (Vector2)transform.position;
+            if (offset.sqrMagnitude <= m_AlertRadius * m_AlertRadius) return true;
+        }
+        return false;
     }
 
     private void ApplyFrame()

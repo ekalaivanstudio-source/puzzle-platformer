@@ -34,6 +34,7 @@ public class DeviceInputProvider : MonoBehaviour
     private InputAction m_ClearAction;
     private InputAction m_RestartAction;
     private InputAction m_LastTryAction;
+    private InputAction m_SwitchCharacterAction;
 
     /// <summary>
     /// Raised when the LastTry action (Tab / Gamepad LT) is pressed during gameplay.
@@ -86,6 +87,9 @@ public class DeviceInputProvider : MonoBehaviour
         m_ClearAction = map.FindAction("Clear", throwIfNotFound: false);
         m_RestartAction = map.FindAction("Restart", throwIfNotFound: false);
         m_LastTryAction = map.FindAction("LastTry", throwIfNotFound: false);
+        // Left Shift / gamepad LB — selects the other character in a co-op level (PlayerParty).
+        // Does nothing in a level with a single character.
+        m_SwitchCharacterAction = map.FindAction("SwitchCharacter", throwIfNotFound: false);
 
         m_InputActionAsset.Enable();
         m_LocallyEnabled = true;
@@ -112,6 +116,7 @@ public class DeviceInputProvider : MonoBehaviour
             if (m_RightAction != null) { m_RightAction.started += OnRightStarted; m_RightAction.canceled += OnRightCanceled; }
             if (m_JumpAction != null) { m_JumpAction.started += OnJumpStarted; m_JumpAction.canceled += OnJumpCanceled; }
             if (m_LastTryAction != null) m_LastTryAction.performed += OnLastTry;
+            if (m_SwitchCharacterAction != null) m_SwitchCharacterAction.performed += OnSwitchCharacter;
             if (m_SubmitAction != null) m_SubmitAction.performed += OnSubmit;
             if (m_UndoAction != null) m_UndoAction.performed += OnUndo;
             if (m_ClearAction != null) m_ClearAction.performed += OnClear;
@@ -123,6 +128,7 @@ public class DeviceInputProvider : MonoBehaviour
             if (m_RightAction != null) { m_RightAction.started -= OnRightStarted; m_RightAction.canceled -= OnRightCanceled; }
             if (m_JumpAction != null) { m_JumpAction.started -= OnJumpStarted; m_JumpAction.canceled -= OnJumpCanceled; }
             if (m_LastTryAction != null) m_LastTryAction.performed -= OnLastTry;
+            if (m_SwitchCharacterAction != null) m_SwitchCharacterAction.performed -= OnSwitchCharacter;
             if (m_SubmitAction != null) m_SubmitAction.performed -= OnSubmit;
             if (m_UndoAction != null) m_UndoAction.performed -= OnUndo;
             if (m_ClearAction != null) m_ClearAction.performed -= OnClear;
@@ -195,6 +201,26 @@ public class DeviceInputProvider : MonoBehaviour
         m_Jump = default;
         m_Left = default;
         m_Right = default;
+    }
+
+    // Co-op: aim the input at the other character. A half-entered chord belongs to the
+    // character it was started for, so it is dropped rather than completed for the new one.
+    private void OnSwitchCharacter(InputAction.CallbackContext c)
+    {
+        if (!IsEnabled) return;
+        if (PlayerParty.TrySwitchCharacter()) ResetChord();
+    }
+
+    /// <summary>
+    /// Same as pressing the switch key — for the on-screen switch button. Returns true when
+    /// the selection changed.
+    /// </summary>
+    public bool RequestSwitchCharacter()
+    {
+        if (!IsEnabled) return false;
+        bool switched = PlayerParty.TrySwitchCharacter();
+        if (switched) ResetChord();
+        return switched;
     }
 
     private void OnLastTry(InputAction.CallbackContext c)

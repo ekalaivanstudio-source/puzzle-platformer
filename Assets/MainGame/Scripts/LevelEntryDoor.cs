@@ -100,7 +100,28 @@ public class LevelEntryDoor : MonoBehaviour
         if (m_HoldOpen > 0f)
             yield return new WaitForSecondsRealtime(m_HoldOpen);
 
-        if (player != null)
+        PlayerParty party = PlayerParty.Coop;
+        if (party != null)
+        {
+            // Co-op: the whole team comes out of this one doorway, Player 1 first, each a
+            // moment after the one before so they read as separate arrivals. Every character
+            // is enabled and shrunk away in the same breath, as below.
+            var arrivals = new System.Collections.Generic.List<Coroutine>();
+            System.Collections.Generic.IReadOnlyList<PlayerController> members = party.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                PlayerController member = members[i];
+                if (member == null) continue;
+
+                if (arrivals.Count > 0 && party.ArrivalStagger > 0f)
+                    yield return new WaitForSecondsRealtime(party.ArrivalStagger);
+
+                member.gameObject.SetActive(true);
+                arrivals.Add(StartCoroutine(member.EnterFromDoorRoutine(InteractionPosition)));
+            }
+            foreach (Coroutine arrival in arrivals) yield return arrival;
+        }
+        else if (player != null)
         {
             // Enabled and handed its arrival point in the same breath: the routine's first
             // statements shrink the body away and park it in the doorway, and nothing has

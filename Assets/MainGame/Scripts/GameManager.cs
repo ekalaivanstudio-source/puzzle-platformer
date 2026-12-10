@@ -86,7 +86,11 @@ public class GameManager : MonoBehaviour
         m_IsGameOver = false;
         DeviceInputProvider.Instance?.SetEnabled(false);
         OnExecutionStarted?.Invoke();
-        PlayerController.Instance?.OnGamePlayStart();
+
+        // Co-op levels run every character's queue at once.
+        PlayerParty party = PlayerParty.Coop;
+        if (party != null) party.StartTeamRun();
+        else PlayerController.Instance?.OnGamePlayStart();
     }
 
     /// <summary>

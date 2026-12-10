@@ -8,15 +8,21 @@ using UnityEngine.InputSystem;
 ///
 /// Flow:
 ///   1. Player enters the switch's trigger zone → "Press E" prompt appears.
-///   2. Player presses E → every target floor toggles. The player keeps going; there is no
-///      control mode and the run is not aborted, so E works both while composing a sequence
-///      and mid-run (the same contract as <see cref="SpikeToggleSwitch"/>).
+///   2. Player presses E → every target floor toggles.
+///        - While composing a sequence (player idle): just the toggle; the queue is kept.
+///        - Mid-run: the run stops dead with the player snapped onto the switch's cell, the
+///          remaining queued inputs are dropped and input is restored — the player then
+///          queues a new sequence to carry on from the switch (same abort as the laser
+///          controllers, via <see cref="PlayerController.ResetAtCheckpoint"/>). There is no
+///          control mode; one press does it all.
 ///
 /// Each target flips its own state, so a switch wired to one floor that starts ON and one that
 /// starts OFF swaps which of the two is safe — the core "route A or route B" puzzle.
 ///
-/// E is ignored while gameplay input is locked (<see cref="DeviceInputProvider.IsEnabled"/>),
-/// e.g. during death, door transitions, or while a lever/laser control mode owns input.
+/// E is ignored while paused, while the restart dialog is open, mid-run while something else
+/// owns the player (<see cref="PlayerController.CanInterruptRun"/>: death, door, portal,
+/// cannon, rides), and — outside a run — whenever gameplay input is locked
+/// (<see cref="DeviceInputProvider.IsEnabled"/>), e.g. a lever/laser control mode.
 ///
 /// Range is polled with an overlap box rather than OnTrigger callbacks because the player is a
 /// kinematic body (same approach as PlatformLever and SpikeToggleSwitch).
@@ -52,6 +58,11 @@ public class ElectricFloorSwitch : MonoBehaviour
     private Collider2D m_Collider;
     private InputAction m_InteractAction;
     private bool m_PlayerInRange;
+
+    // The character standing in range — in a co-op level not necessarily the selected one.
+    private PlayerController m_PlayerInRangeController;
+    private PlayerController InRangePlayer =>
+        m_PlayerInRangeController != null ? m_PlayerInRangeController : PlayerController.Instance;
     private bool m_LastShownOn;
     private bool m_VisualInitialized;
 
@@ -121,7 +132,7 @@ public class ElectricFloorSwitch : MonoBehaviour
         {
             Collider2D h = m_OverlapResults[i];
             if (h.gameObject == gameObject) continue;
-            if (h.CompareTag(m_PlayerTag)) { inside = true; break; }
+            if (h.CompareTag(m_PlayerTag)) { inside = true; m_PlayerInRangeController = h.GetComponentInParent<PlayerController>(); break; }
         }
 
         if (inside == m_PlayerInRange) return;
@@ -134,9 +145,28 @@ public class ElectricFloorSwitch : MonoBehaviour
     private void OnInteract(InputAction.CallbackContext ctx)
     {
         if (!m_PlayerInRange) return;
-        if (DeviceInputProvider.Instance != null && !DeviceInputProvider.Instance.IsEnabled) return;
         if (m_TargetFloors == null || m_TargetFloors.Length == 0) return;
+        // Pause and the restart dialog lock input too, but mid-run input is ALREADY locked,
+        // so IsEnabled alone cannot tell "paused during a run" from "running" — ask directly.
+        if (MainGame.UI.Unified.PauseMenuScreen.IsPaused || RestartConfirmationUI.IsOpen) return;
 
+        PlayerController player = InRangePlayer;
+        if (player != null && player.IsExecuting)
+        {
+            // Mid-run: stop dead on the switch's cell, drop the rest of the queue and hand
+            // input back, so the player can queue a fresh sequence from the switch.
+            // Refused while death / door / portal / cannon / a ride owns the body.
+            if (!player.CanInterruptRun) return;
+            player.ResetAtCheckpoint(transform.position);
+        }
+        else if (DeviceInputProvider.Instance != null && !DeviceInputProvider.Instance.IsEnabled)
+        {
+            // Not running and input locked: end-of-turn return, a lever/laser control mode, etc.
+            return;
+        }
+
+        // After the abort on purpose: ResetAtCheckpoint fires OnTurnReset, and the floors only
+        // listen to OnFullReset, so the flip below survives it.
         foreach (ElectrifiedFloor floor in m_TargetFloors)
             if (floor != null) floor.Toggle();
 
