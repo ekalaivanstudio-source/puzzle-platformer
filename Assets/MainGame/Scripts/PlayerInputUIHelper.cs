@@ -236,8 +236,11 @@ public class PlayerInputUIHelper : MonoBehaviour
 
         // Validate the newly added action against the correct sequence.
         // Slots marked ActionTypeEnum.Any are wildcards â€” any input is accepted.
+        // Co-op levels skip it: the correct sequence describes one robot's solution, and in
+        // two-player modes this row is hidden while both players type (CoopQueueHUD draws them).
         if (!m_IsRejecting && m_CorrectSequence != null && m_CorrectSequence.Length > 0
-            && count > m_PreviousSequenceCount)
+            && count > m_PreviousSequenceCount
+            && (SequenceManager.Instance == null || !SequenceManager.Instance.IsMultiSlot))
         {
             int newIndex = count - 1;
             if (newIndex < m_CorrectSequence.Length
@@ -346,6 +349,25 @@ public class PlayerInputUIHelper : MonoBehaviour
             }
 
         }
+    }
+
+    /// <summary>
+    /// Shows or hides the command row and its Enter hint. Co-op levels hide it: the two-row
+    /// <see cref="CoopQueueHUD"/> draws every robot's queue instead.
+    /// </summary>
+    public void SetRowVisible(bool visible)
+    {
+        SetGroupVisible(inputContainer, visible);
+        if (m_ButtonIndicationRT != null) SetGroupVisible(m_ButtonIndicationRT, visible);
+    }
+
+    private static void SetGroupVisible(Transform t, bool visible)
+    {
+        if (t == null) return;
+        CanvasGroup g = t.GetComponent<CanvasGroup>();
+        if (g == null) g = t.gameObject.AddComponent<CanvasGroup>();
+        g.alpha = visible ? 1f : 0f;
+        g.blocksRaycasts = visible;
     }
 
     /// <summary>

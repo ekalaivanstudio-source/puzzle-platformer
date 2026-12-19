@@ -56,7 +56,8 @@ public class CoopSwitchButton : MonoBehaviour
     private void Update()
     {
         PlayerParty party = PlayerParty.Coop;
-        if (party == null)
+        // Two people each own a robot: there is nothing to switch to.
+        if (party == null || CoopSession.EachPlayerOwnsARobot)
         {
             Hide();
             return;

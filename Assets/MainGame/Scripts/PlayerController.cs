@@ -352,6 +352,9 @@ public class PlayerController : MonoBehaviour
     /// </summary>
     public bool IsExecuting => m_IsGamePlaying;
 
+    /// <summary>Index of the command running now, or -1 between runs. Drawn by the co-op queue HUD.</summary>
+    public int CurrentCommandIndex => m_IsGamePlaying ? m_CurrentCommandIndex : -1;
+
     /// <summary>
     /// True while a run is in progress AND a level interactable may cut it short with
     /// <see cref="ResetAtCheckpoint"/> — the queued commands own the body and nothing else
@@ -637,7 +640,8 @@ public class PlayerController : MonoBehaviour
     // MovePosition — velocity checks here used to leave the player idling mid-walk.
     private void UpdateAnimationState()
     {
-        if (m_Animator == null) return;
+        // An ally robot drawn with its own art (RobotAbility skin) switches the animator off.
+        if (m_Animator == null || !m_Animator.enabled) return;
 
         // Ground pound outranks the jump clip: it is only ever set while airborne, and it
         // means this descent is no longer the back half of an arc that lands where it left.
@@ -1382,10 +1386,23 @@ public class PlayerController : MonoBehaviour
             }
 
             // Something solid fills the destination cell - stop, still on the grid.
-            if (IsCellBlocked(sign)) break;
+            // Co-op: with a team-mate close by, team-mates are left to ArbitrateStep below.
+            bool arbitrate = NeedsStepArbitration();
+            if (IsCellBlocked(sign, includeTeammates: !arbitrate)) break;
 
             Vector2 stepOffset = new Vector2(sign * GridWorld.CellSize, 0f);
             Vector2 stepTarget = m_Rigidbody.position + stepOffset;
+
+            if (arbitrate)
+            {
+                yield return ArbitrateStep(CellOf(m_Rigidbody.position), CellOf(stepTarget));
+                if (!m_StepAllowed || !m_IsGamePlaying)
+                {
+                    m_StepState = StepState.None;
+                    if (m_IsGamePlaying) PlayTeammateBump(sign);
+                    break;
+                }
+            }
 
             // Nothing under the destination cell - this step walks off a ledge. Play it as
             // a small hop across that same one-cell distance rather than a flat slide into
@@ -1411,6 +1428,7 @@ public class PlayerController : MonoBehaviour
             else
                 yield return MoveOverTime(stepTarget, stepDuration);
             m_IsWalking = false;
+            m_StepState = StepState.None;   // arrived: the cell is simply occupied now
 
             // Stepped off a ledge - drop to the surface below before the next step. The hop
             // hands over the speed it was already descending at, so the drop continues the
@@ -1422,6 +1440,7 @@ public class PlayerController : MonoBehaviour
 
         m_IsWalking = false;
         m_IsPushing = false;
+        m_StepState = StepState.None;
         m_IsScriptedMotion = wasScripted;
         SnapToGrid();
     }
@@ -1714,10 +1733,23 @@ public class PlayerController : MonoBehaviour
         // rather than flat — a take-off stretches, it does not compress.
         m_JumpFeel.Play(transform.position, transform, Vector2.right);
 
-        // Effective gravity that peaks at m_JumpHeight in exactly half of m_JumpDuration:
+        // Co-op: taking off from NOVA's head launches the jump much higher (GDD "NOVA – Leap
+        // Assistance: acts as a support platform or launching point"). The air time grows with
+        // the square root of the height, so the bigger arc still reads as the same gravity.
+        float jumpHeight = m_JumpHeight;
+        float jumpDuration = m_JumpDuration;
+        RobotAbility launchPad = LaunchPadUnderFeet();
+        if (launchPad != null && launchPad.LaunchBonusHeight > 0f)
+        {
+            jumpHeight += launchPad.LaunchBonusHeight;
+            jumpDuration *= Mathf.Sqrt(jumpHeight / m_JumpHeight);
+            launchPad.NotifyInEffect();
+        }
+
+        // Effective gravity that peaks at jumpHeight in exactly half of jumpDuration:
         //   g = 2h / tHalf^2        v0y = g * tHalf
-        float tHalf = m_JumpDuration * 0.5f;
-        float gEff = 2f * m_JumpHeight / (tHalf * tHalf);
+        float tHalf = jumpDuration * 0.5f;
+        float gEff = 2f * jumpHeight / (tHalf * tHalf);
         float v0y = gEff * tHalf;
 
         Vector2 start = m_Rigidbody.position;
@@ -1727,10 +1759,11 @@ public class PlayerController : MonoBehaviour
         // lands on an elevated or lowered platform at the right moment rather than
         // overshooting it.
         float landingY = start.y;
+        float rayTop = start.y + jumpHeight + 1f;
         RaycastHit2D surface = Physics2D.Raycast(
-            new Vector2(targetX, start.y + m_JumpHeight + 1f),
+            new Vector2(targetX, rayTop),
             Vector2.down,
-            m_JumpHeight + 20f,
+            jumpHeight + 20f,
             WalkableMask);
 
         // An empty destination column — a jump out over a pit or off the end of a platform.
@@ -1738,9 +1771,18 @@ public class PlayerController : MonoBehaviour
         // at the height it launched from, so the drop is the same curve carrying on rather
         // than a straight fall starting where the jump gave up.
         bool hasLandingSurface = surface.collider != null;
+        float surfaceY = hasLandingSurface ? surface.point.y : float.NegativeInfinity;
+
+        // Co-op: a team-mate standing in the destination column is a platform to land on.
+        float? mateTop = TeammateTopInColumn(targetX, rayTop);
+        if (mateTop.HasValue && mateTop.Value > surfaceY)
+        {
+            hasLandingSurface = true;
+            surfaceY = mateTop.Value;
+        }
 
         if (hasLandingSurface)
-            landingY = surface.point.y + FootOffset();
+            landingY = surfaceY + FootOffset();
 
         float dY = landingY - start.y;
 
@@ -1748,7 +1790,7 @@ public class PlayerController : MonoBehaviour
         // A negative discriminant means the jump cannot reach that height at all; fall
         // back to the flat-ground duration.
         float disc = v0y * v0y - 2f * gEff * dY;
-        float tLand = disc >= 0f ? (v0y + Mathf.Sqrt(disc)) / gEff : m_JumpDuration;
+        float tLand = disc >= 0f ? (v0y + Mathf.Sqrt(disc)) / gEff : jumpDuration;
         float vx = tLand > 0f ? horizontalDistance / tLand : 0f;
 
         // Face direction for lateral jumps
@@ -2276,8 +2318,33 @@ public class PlayerController : MonoBehaviour
         Vector2 playerCell = GridWorld.SnapToCell(m_Rigidbody.position);
         Vector2 spikeCell = GridWorld.SnapToCell((Vector2)other.transform.position);
 
-        return Mathf.Approximately(playerCell.x, spikeCell.x)
+        bool inSpikeCell = Mathf.Approximately(playerCell.x, spikeCell.x)
             && Mathf.Approximately(playerCell.y, spikeCell.y);
+
+        // Co-op: a spike-proof robot (PIXEL) stands in the spike's cell unharmed — its ability
+        // switches on right here, where the obstacle is (GDD: location-based activation).
+        if (inSpikeCell && Ability != null && Ability.IgnoresSpikes)
+        {
+            Ability.NotifyInEffect();
+            return false;
+        }
+        return inSpikeCell;
+    }
+
+    // The co-op ability on this character, or null for a plain robot like Byte.
+    private RobotAbility m_Ability;
+    private bool m_AbilityResolved;
+    private RobotAbility Ability
+    {
+        get
+        {
+            if (!m_AbilityResolved || (m_Ability == null && Time.frameCount % 60 == 0))
+            {
+                m_AbilityResolved = true;
+                m_Ability = GetComponent<RobotAbility>();
+            }
+            return m_Ability;
+        }
     }
 
     // True when a walkable surface sits directly under the player's footprint. A thin
@@ -2300,7 +2367,9 @@ public class PlayerController : MonoBehaviour
         Vector2 size = new Vector2(b.size.x * k_ProbeShrink, k_GroundProbeThickness);
         Vector2 centre = new Vector2(b.center.x, b.min.y - k_GroundProbeThickness * 0.5f);
 
-        return Physics2D.OverlapBox(centre, size, 0f, WalkableMask) != null;
+        // Co-op: a team-mate's head is ground too.
+        return Physics2D.OverlapBox(centre, size, 0f, WalkableMask) != null
+            || TeammateOverlaps(centre, size);
     }
 
     // CheckIsGrounded asked one step early: would a surface sit under the player's
@@ -2316,7 +2385,8 @@ public class PlayerController : MonoBehaviour
         Vector2 centre = new Vector2(
             b.center.x + offset.x, b.min.y + offset.y - k_GroundProbeThickness * 0.5f);
 
-        return Physics2D.OverlapBox(centre, size, 0f, WalkableMask) != null;
+        return Physics2D.OverlapBox(centre, size, 0f, WalkableMask) != null
+            || TeammateOverlaps(centre, size);
     }
 
     // How far the player can drop before landing, capped at maxDistance. Returns
@@ -2346,7 +2416,10 @@ public class PlayerController : MonoBehaviour
         RaycastHit2D hit = Physics2D.BoxCast(
             origin, size, 0f, Vector2.down, maxDistance, WalkableMask);
 
-        return hit.collider != null ? Mathf.Min(hit.distance, maxDistance) : maxDistance;
+        float distance = hit.collider != null ? Mathf.Min(hit.distance, maxDistance) : maxDistance;
+
+        // Co-op: a team-mate below is a surface to land on, exactly like a platform.
+        return Mathf.Min(distance, TeammateTopDistanceBelow(b.center.x, size.x, b.min.y, maxDistance));
     }
 
     // True when the cell one step away in `sign` is filled by something solid.
@@ -2367,11 +2440,17 @@ public class PlayerController : MonoBehaviour
     //
     // A OneWayGate that refuses this direction counts as solid here too — so the walk, the
     // conveyor carry and anything else that asks this question all respect gates.
-    private bool IsCellBlocked(float sign)
+    private bool IsCellBlocked(float sign, bool includeTeammates = true)
     {
         if (m_Collider == null || Mathf.Approximately(sign, 0f)) return false;
 
         if (GateRefusingStep(sign) != null) return true;
+
+        // Co-op: a team-mate standing in (or stepping into) the cell fills it. MoveHorizontal
+        // leaves this out and asks ArbitrateStep instead, which also lets a robot follow one
+        // that is walking away in the same beat.
+        if (includeTeammates && IsCellHeldByTeammate(CellOf(m_Rigidbody.position + new Vector2(Mathf.Sign(sign) * GridWorld.CellSize, 0f))))
+            return true;
 
         Bounds b = m_Collider.bounds;
 
@@ -2449,6 +2528,10 @@ public class PlayerController : MonoBehaviour
         Vector2 size = b.size * k_ProbeShrink;
         Vector2 delta = to - from;
         float distance = delta.magnitude;
+
+        // Co-op: team-mates are solid. Only a move that pushes further INTO a team-mate is
+        // refused, so two bodies that ended up touching can always move apart.
+        if (TeammateBlocksMove(from + colliderOffset, to + colliderOffset, size)) return true;
 
         // Nothing to sweep (a purely vertical step at the apex, say) — ask about the
         // destination itself, which is all a zero-length cast could report anyway.
@@ -2532,6 +2615,270 @@ public class PlayerController : MonoBehaviour
         m_Rigidbody.position = GridWorld.SnapToCell(m_Rigidbody.position);
     }
 
+    // --- Co-op: team-mates are solid bodies ---------------------------------------
+    //
+    // GDD "Character Collision System": the robots cannot pass through each other or share a
+    // cell, a robot can stand (and land) on a team-mate's head, and a jump can carry one over
+    // the other. Every probe above asks the helpers here in addition to the level geometry.
+    // Team-mates are tested as plain boxes (their collider bounds) rather than through the
+    // physics layers, so a character never detects its own collider and single-character
+    // levels — where there are no team-mates — are untouched.
+
+    private static readonly List<PlayerController> s_NoTeam = new List<PlayerController>();
+
+    private static IReadOnlyList<PlayerController> Team()
+    {
+        PlayerParty party = PlayerParty.Coop;
+        return party != null ? party.Members : s_NoTeam;
+    }
+
+    // A team-mate whose body is in the level and solid right now: not dead, not through the
+    // exit, not hidden for an arrival, not inside a cannon or a lift.
+    private bool IsSolidTeammate(PlayerController m) =>
+        m != null && m != this && m.isActiveAndEnabled && !m.m_IsDead && !m.m_IsWinning &&
+        !m.m_IsPortalAnimating && !m.m_IsRidingCannon && !m.m_IsRidden &&
+        m.m_Collider != null && m.m_Collider.enabled;
+
+    private const float k_TeamTouchSlack = 0.02f;
+
+    private static bool BoxesOverlap(Vector2 centre, Vector2 size, Bounds other, float slack = k_TeamTouchSlack)
+    {
+        Vector2 half = size * 0.5f;
+        return centre.x + half.x > other.min.x + slack && centre.x - half.x < other.max.x - slack
+            && centre.y + half.y > other.min.y + slack && centre.y - half.y < other.max.y - slack;
+    }
+
+    private static float OverlapArea(Vector2 centre, Vector2 size, Bounds other)
+    {
+        Vector2 half = size * 0.5f;
+        float w = Mathf.Min(centre.x + half.x, other.max.x) - Mathf.Max(centre.x - half.x, other.min.x);
+        float h = Mathf.Min(centre.y + half.y, other.max.y) - Mathf.Max(centre.y - half.y, other.min.y);
+        return w > 0f && h > 0f ? w * h : 0f;
+    }
+
+    // True when the box touches a solid team-mate's body.
+    private bool TeammateOverlaps(Vector2 centre, Vector2 size)
+    {
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+            if (IsSolidTeammate(team[i]) && BoxesOverlap(centre, size, team[i].m_Collider.bounds, 0f))
+                return true;
+        return false;
+    }
+
+    // Distance from the feet (at footY, a strip `width` wide around centreX) down to the top of
+    // the nearest team-mate below, or maxDistance when none is in reach.
+    private float TeammateTopDistanceBelow(float centreX, float width, float footY, float maxDistance)
+    {
+        float best = maxDistance;
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m)) continue;
+            Bounds o = m.m_Collider.bounds;
+            if (centreX + width * 0.5f <= o.min.x || centreX - width * 0.5f >= o.max.x) continue;
+            float gap = footY - o.max.y;
+            if (gap < -k_ProbeShrinkSlack) continue;            // beside or above us, not below
+            best = Mathf.Min(best, Mathf.Max(0f, gap));
+        }
+        return best;
+    }
+
+    private const float k_ProbeShrinkSlack = 0.06f;
+
+    // A sweep of the body box from `fromCentre` to `toCentre` that ends deeper inside a
+    // team-mate than it started.
+    private bool TeammateBlocksMove(Vector2 fromCentre, Vector2 toCentre, Vector2 size)
+    {
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m)) continue;
+            Bounds o = m.m_Collider.bounds;
+            if (!BoxesOverlap(toCentre, size, o)) continue;
+            if (OverlapArea(toCentre, size, o) > OverlapArea(fromCentre, size, o) + 1e-4f) return true;
+        }
+        return false;
+    }
+
+    // A team-mate occupies `cell` now, or has claimed it for the step it is taking.
+    private bool IsCellHeldByTeammate(Vector2Int cell)
+    {
+        Vector2 centre = new Vector2(cell.x, cell.y) * GridWorld.CellSize;
+        Vector2 size = new Vector2(GridWorld.CellSize * 0.8f, GridWorld.CellSize * 0.8f);
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m)) continue;
+            if (m.m_StepState != StepState.None && m.m_StepTo == cell) return true;
+            if (m.m_StepState == StepState.Moving && m.m_StepFrom == cell) continue;   // leaving it
+            if (BoxesOverlap(centre, size, m.m_Collider.bounds)) return true;
+        }
+        return false;
+    }
+
+    private const float k_LaunchProbeDepth = 0.3f;
+
+    // The NOVA (or other launch pad) this character is standing on, or null.
+    private RobotAbility LaunchPadUnderFeet()
+    {
+        if (m_Collider == null) return null;
+        Bounds b = m_Collider.bounds;
+        // A generous band under the feet, unlike the thin ground probe: whether a landing
+        // settled flush or a hair above the pad must not decide whether the launch fires.
+        // The shrunk width still keeps a robot merely standing BESIDE the pad out of it.
+        Vector2 size = new Vector2(b.size.x * k_ProbeShrink, k_LaunchProbeDepth);
+        Vector2 centre = new Vector2(b.center.x, b.min.y);
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m) || !BoxesOverlap(centre, size, m.m_Collider.bounds, 0f)) continue;
+            if (m.m_Collider.bounds.max.y > b.min.y + k_LaunchProbeDepth * 0.5f) continue; // not under us
+            RobotAbility pad = m.Ability;
+            if (pad != null && pad.IsLaunchPad) return pad;
+        }
+        return null;
+    }
+
+    // Height of the highest team-mate top in the column at `x`, below `fromY`, ignoring any
+    // team-mate stacked on top of this character. Null when the column holds none.
+    private float? TeammateTopInColumn(float x, float fromY)
+    {
+        float? best = null;
+        Bounds me = m_Collider.bounds;
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m)) continue;
+            Bounds o = m.m_Collider.bounds;
+            if (x <= o.min.x || x >= o.max.x || o.max.y >= fromY) continue;
+            bool ridingOnMe = o.min.y >= me.max.y - k_ProbeShrinkSlack &&
+                              o.max.x > me.min.x && o.min.x < me.max.x;
+            if (ridingOnMe) continue;
+            if (!best.HasValue || o.max.y > best.Value) best = o.max.y;
+        }
+        return best;
+    }
+
+    // ─── Simultaneous steps ──────────────────────────────────────────────────────
+    //
+    // Both robots step in the same beats, often on the same physics frame. Deciding "is the
+    // next cell free?" one robot at a time would let whichever happened to run first win, so
+    // the outcome of the same queues could differ between runs. Instead, when a team-mate is
+    // close, each step is posted first and judged a couple of physics frames later, once every
+    // robot starting a step at the same moment has posted its own:
+    //   • two robots stepping into the same cell     → both stop (they bump)
+    //   • two robots stepping into each other (swap)  → both stop (no passing through)
+    //   • a robot stepping into a cell being vacated  → waits for that robot's verdict, then
+    //                                                   follows it if it really moves
+    //   • a robot stepping into a standing team-mate  → stops, exactly as at a wall
+
+    private enum StepState { None, Pending, Moving }
+
+    private StepState m_StepState;
+    private Vector2Int m_StepFrom;
+    private Vector2Int m_StepTo;
+    private bool m_StepTieBlocked;
+    private bool m_StepAllowed;
+
+    private const int k_StepArbitrationRadius = 3;
+
+    private bool NeedsStepArbitration()
+    {
+        Vector2Int here = CellOf(m_Rigidbody.position);
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            // A team-mate that is not running its queue cannot step into anything; the plain
+            // occupancy test in IsCellBlocked is enough for it. The distance test is between the
+            // two bodies, so both robots always agree on whether to arbitrate.
+            if (!IsSolidTeammate(m) || !m.m_IsGamePlaying) continue;
+            Vector2Int there = CellOf(m.m_Rigidbody.position);
+            if (Mathf.Abs(there.x - here.x) <= k_StepArbitrationRadius &&
+                Mathf.Abs(there.y - here.y) <= k_StepArbitrationRadius)
+                return true;
+        }
+        return false;
+    }
+
+    private IEnumerator ArbitrateStep(Vector2Int from, Vector2Int to)
+    {
+        m_StepFrom = from;
+        m_StepTo = to;
+        m_StepTieBlocked = false;
+        m_StepState = StepState.Pending;
+
+        // Long enough for a team-mate that started this beat a frame later to post too.
+        yield return new WaitForFixedUpdate();
+        yield return new WaitForFixedUpdate();
+
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            int verdict = JudgeStep();
+            if (verdict >= 0)
+            {
+                m_StepAllowed = verdict == 1;
+                m_StepState = m_StepAllowed ? StepState.Moving : StepState.None;
+                yield break;
+            }
+            yield return new WaitForFixedUpdate();
+        }
+
+        m_StepAllowed = false;
+        m_StepState = StepState.None;
+    }
+
+    // 1 = step, 0 = blocked, -1 = waiting on a team-mate's own verdict.
+    private int JudgeStep()
+    {
+        if (m_StepTieBlocked) return 0;
+
+        Vector2 targetCentre = new Vector2(m_StepTo.x, m_StepTo.y) * GridWorld.CellSize;
+        Vector2 cellSize = new Vector2(GridWorld.CellSize * 0.8f, GridWorld.CellSize * 0.8f);
+
+        int verdict = 1;
+        var team = Team();
+        for (int i = 0; i < team.Count; i++)
+        {
+            PlayerController m = team[i];
+            if (!IsSolidTeammate(m)) continue;
+
+            switch (m.m_StepState)
+            {
+                case StepState.Moving:
+                    if (m.m_StepTo == m_StepTo) return 0;
+                    break;
+
+                case StepState.Pending:
+                    if (m.m_StepTo == m_StepTo || (m.m_StepTo == m_StepFrom && m.m_StepFrom == m_StepTo))
+                    {
+                        m.m_StepTieBlocked = true;   // symmetric: it stops too
+                        return 0;
+                    }
+                    if (m.m_StepFrom == m_StepTo) verdict = -1;   // following it: wait for its verdict
+                    break;
+
+                default:
+                    if (BoxesOverlap(targetCentre, cellSize, m.m_Collider.bounds)) return 0;
+                    break;
+            }
+        }
+        return verdict;
+    }
+
+    // A small "bump" where two robots met.
+    private void PlayTeammateBump(float sign)
+    {
+        Vector2 at = m_Rigidbody.position + new Vector2(sign * GridWorld.HalfCell, 0f);
+        CoopVfx.Burst(this, at, new Color(1f, 1f, 1f, 0.8f), 0.2f, 1.1f, 0.25f);
+    }
+
     // --- Turn End / Abort --------------------------------------------------------
 
     private void EndTurn()
@@ -2579,6 +2926,8 @@ public class PlayerController : MonoBehaviour
         m_IsGroundPounding = false;
         m_PassiveFallSpeed = 0f;
         m_PassiveFallDistance = 0f;
+        m_StepState = StepState.None;
+        m_StepTieBlocked = false;
 
         // Same reasoning for the cannon flight's two presentation effects. A shot killed
         // part-way — a death, a checkpoint, a win triggered mid-air — never reaches the
@@ -3185,6 +3534,14 @@ public class PlayerController : MonoBehaviour
     public void OnLaserHit()
     {
         if (!m_IsHazardable) return;
+
+        // Co-op: a laser-proof robot (ECHO) walks through beams.
+        if (Ability != null && Ability.IgnoresLasers)
+        {
+            Ability.NotifyInEffect();
+            return;
+        }
+
         AbortExecution();
         StartCoroutine(DeathRoutine());
     }
