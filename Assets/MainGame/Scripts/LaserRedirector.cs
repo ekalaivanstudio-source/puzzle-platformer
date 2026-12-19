@@ -164,7 +164,11 @@ public class LaserRedirector : MonoBehaviour
             }
         }
 
-        Vector2 endPoint;
+        Vector2 endPoint = hit.collider != null ? hit.point : origin + outDir * dist;
+
+        // Co-op: a laser-proof robot (ECHO) in this segment stops it with its body.
+        if (RobotAbility.ClipBeam(origin, ref endPoint))
+            hit = default;
 
         if (hit.collider != null)
         {
@@ -180,10 +184,6 @@ public class LaserRedirector : MonoBehaviour
                 // Notify a laser-destructible push brick if the beam terminates on one.
                 hit.collider.GetComponentInParent<PushBrick>()?.OnLaserHit();
             }
-        }
-        else
-        {
-            endPoint = origin + outDir * dist;
         }
 
         lr.enabled = true;

@@ -55,6 +55,16 @@ public class DeviceInputProvider : MonoBehaviour
     private bool m_LocallyEnabled;
     public bool IsEnabled => m_LocallyEnabled;
 
+    // Local two-player co-op: LocalCoopInput gives each player their own keys and queue, so
+    // this provider stops queuing, submitting and editing (Restart and LastTry still work).
+    private static bool TwoPlayerOwnsKeys => CoopSession.IsLocalTwoPlayer && PlayerParty.Coop != null;
+
+    // A co-op screen (mode menu, room code entry) is taking keystrokes.
+    private static bool MenuOwnsKeys => CoopModeMenu.IsOpen;
+
+    // Gameplay keys this provider should act on right now.
+    private bool AcceptsGameplay => IsEnabled && !TwoPlayerOwnsKeys && !MenuOwnsKeys;
+
     // ─── Lifecycle ───────────────────────────────────────────────────────────
 
     private void Awake()
@@ -163,7 +173,7 @@ public class DeviceInputProvider : MonoBehaviour
     // Jump already held → this press completes the chord (Space, then Right).
     private void OnDirectionStarted(ref ChordKey dir, ActionTypeEnum jumpAction, bool isRight)
     {
-        if (!IsEnabled) return;
+        if (!AcceptsGameplay) return;
         dir = new ChordKey { Held = true };
         m_RightPressedLast = isRight;
         if (m_Jump.Held && !m_Jump.Consumed)
@@ -177,7 +187,7 @@ public class DeviceInputProvider : MonoBehaviour
     // A direction already held → this press completes the chord (Right, then Space).
     private void OnJumpStarted(InputAction.CallbackContext c)
     {
-        if (!IsEnabled) return;
+        if (!AcceptsGameplay) return;
         m_Jump = new ChordKey { Held = true };
 
         bool right = m_Right.Held && !m_Right.Consumed;
@@ -191,7 +201,7 @@ public class DeviceInputProvider : MonoBehaviour
     // A key released without having joined a chord queues its own action.
     private void OnKeyReleased(ref ChordKey key, ActionTypeEnum action)
     {
-        bool queue = IsEnabled && key.Held && !key.Consumed;
+        bool queue = AcceptsGameplay && key.Held && !key.Consumed;
         key = default;
         if (queue) TryQueue(action);
     }
@@ -207,7 +217,7 @@ public class DeviceInputProvider : MonoBehaviour
     // character it was started for, so it is dropped rather than completed for the new one.
     private void OnSwitchCharacter(InputAction.CallbackContext c)
     {
-        if (!IsEnabled) return;
+        if (!AcceptsGameplay) return;
         if (PlayerParty.TrySwitchCharacter()) ResetChord();
     }
 
@@ -253,14 +263,36 @@ public class DeviceInputProvider : MonoBehaviour
         return true;
     }
 
-    private void OnUndo(InputAction.CallbackContext c) { if (IsEnabled) { SequenceManager.Instance?.RemoveLastAction(); AudioManager.Instance?.PlayUndo(); } }
-    private void OnClear(InputAction.CallbackContext c) { if (IsEnabled) { SequenceManager.Instance?.ClearSequence(); AudioManager.Instance?.PlayClear(); } }
+    private void OnUndo(InputAction.CallbackContext c) { if (AcceptsGameplay) { SequenceManager.Instance?.RemoveLastAction(); AudioManager.Instance?.PlayUndo(); } }
+    private void OnClear(InputAction.CallbackContext c) { if (AcceptsGameplay) { SequenceManager.Instance?.ClearSequence(); AudioManager.Instance?.PlayClear(); } }
     // R restarts straight away - no confirmation dialog. Skipped while the home-screen
     // confirmation is up so R cannot reload the level from underneath it.
     private void OnRestart(InputAction.CallbackContext c)
     {
         if (RestartConfirmationUI.IsOpen || MainGame.UI.Unified.PauseMenuScreen.IsPaused) return;
+        if (MenuOwnsKeys) return;
+
+        // Online: both machines reload together, or they would be playing different levels.
+        if (CoopSession.IsOnline)
+        {
+            CoopNetSession.Instance.RequestRestart();
+            return;
+        }
         GameManager.Instance?.RestartLevel();
     }
-    private void OnSubmit(InputAction.CallbackContext c) { if (IsEnabled) { GameManager.Instance?.OnPlayClicked(); AudioManager.Instance?.PlaySubmit(); } }
+    private void OnSubmit(InputAction.CallbackContext c)
+    {
+        if (!AcceptsGameplay) return;
+
+        // Online co-op: Enter confirms this player's sequence; the host starts the run once
+        // both players have confirmed (CoopNetSession).
+        if (CoopSession.IsOnline && PlayerParty.Coop != null)
+        {
+            CoopNetSession.Instance.ToggleLocalReady();
+            return;
+        }
+
+        GameManager.Instance?.OnPlayClicked();
+        AudioManager.Instance?.PlaySubmit();
+    }
 }

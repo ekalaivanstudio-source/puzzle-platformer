@@ -73,6 +73,7 @@ public class PlayerParty : MonoBehaviour
         s_Instance = null;
         s_HasCheckedScene = false;
         ActiveCharacterChanged = null;
+        ReadyChanged = null;
     }
 
     /// <summary>
@@ -234,6 +235,8 @@ public class PlayerParty : MonoBehaviour
         get
         {
             if (m_Members.Count < 2) return false;
+            // Two people: each owns one robot, so there is nothing to switch to.
+            if (CoopSession.EachPlayerOwnsARobot) return false;
             if (MainGame.UI.Unified.PauseMenuScreen.IsPaused || RestartConfirmationUI.IsOpen) return false;
             if (DeviceInputProvider.Instance != null && !DeviceInputProvider.Instance.IsEnabled) return false;
             foreach (PlayerController m in m_Members)
@@ -258,6 +261,21 @@ public class PlayerParty : MonoBehaviour
         ApplySelection(raiseEvent: true);
         AudioManager.Instance?.PlayButton();
         return true;
+    }
+
+    /// <summary>
+    /// Points the shared input (keyboard HUD row, <see cref="PlayerController.Instance"/>) at
+    /// the robot a player controls. Unlike <see cref="Select"/> it ignores the switching rules:
+    /// online, the robot a machine types for is fixed by the session, not chosen with the
+    /// switch key. Silent, and only while the team is standing still.
+    /// </summary>
+    public void SelectForPlayer(int index)
+    {
+        if (index < 0 || index >= m_Members.Count) return;
+        foreach (PlayerController m in m_Members)
+            if (m != null && m.IsExecuting) return;
+        m_ActiveIndex = index;
+        ApplySelection(raiseEvent: true);
     }
 
     /// <summary>Static entry point for the switch key and the on-screen button.</summary>
@@ -295,7 +313,8 @@ public class PlayerParty : MonoBehaviour
                 if (m != null && m.IsExecuting) { running = true; break; }
 
             PlayerController active = ActiveMember;
-            if (!running && active != null) return active.transform.position;
+            // Solo follows the robot being typed for; two players always frame both robots.
+            if (!running && active != null && !CoopSession.EachPlayerOwnsARobot) return active.transform.position;
 
             Vector3 sum = Vector3.zero;
             int count = 0;
@@ -309,7 +328,67 @@ public class PlayerParty : MonoBehaviour
         }
     }
 
+    // ─── Ready / confirm (two-player modes) ───────────────────────────────────────
+    //
+    // GDD "Simultaneous Sequence Execution": each player enters their robot's sequence and
+    // confirms it with Enter / A. The run starts the moment the last player confirms — so
+    // whoever finishes last is the one whose press executes. Editing a confirmed sequence takes
+    // the confirmation back. Solo mode never uses this: Enter runs everything at once.
+
+    private readonly List<bool> m_Ready = new List<bool>();
+
+    /// <summary>Raised when any player's ready flag changes.</summary>
+    public static event System.Action ReadyChanged;
+
+    /// <summary>True when the player controlling <paramref name="slot"/> has confirmed.</summary>
+    public bool IsReady(int slot) => slot >= 0 && slot < m_Ready.Count && m_Ready[slot];
+
+    /// <summary>True once every robot's player has confirmed.</summary>
+    public bool AllReady
+    {
+        get
+        {
+            for (int i = 0; i < m_Members.Count; i++)
+                if (!IsReady(i)) return false;
+            return m_Members.Count > 0;
+        }
+    }
+
+    /// <summary>Sets one player's confirmation. Returns true when it changed.</summary>
+    public bool SetReady(int slot, bool ready)
+    {
+        if (slot < 0 || slot >= m_Members.Count) return false;
+        while (m_Ready.Count < m_Members.Count) m_Ready.Add(false);
+        if (m_Ready[slot] == ready) return false;
+        m_Ready[slot] = ready;
+        ReadyChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>Takes every confirmation back (a run started, or the turn ended).</summary>
+    public void ClearReady()
+    {
+        bool any = false;
+        for (int i = 0; i < m_Ready.Count; i++) { any |= m_Ready[i]; m_Ready[i] = false; }
+        if (any) ReadyChanged?.Invoke();
+    }
+
+    private void OnEnable() => GameManager.OnTurnReset += ClearReady;
+    private void OnDisable() => GameManager.OnTurnReset -= ClearReady;
+
     // ─── Turn flow ───────────────────────────────────────────────────────────────
+
+    /// <summary>True while a run, a team reset or the win outro owns the level.</summary>
+    public bool IsBusy
+    {
+        get
+        {
+            if (m_TeamResetInProgress || m_TeamWinInProgress || m_TurnEndRoutine != null) return true;
+            foreach (PlayerController m in m_Members)
+                if (m != null && (m.IsExecuting || m.IsDead)) return true;
+            return false;
+        }
+    }
 
     /// <summary>Starts every character's queue at once. Called by <see cref="GameManager.OnPlayClicked"/>.</summary>
     public void StartTeamRun()
@@ -318,6 +397,7 @@ public class PlayerParty : MonoBehaviour
 
         SequenceManager.Instance?.EnsureSlots(m_Members.Count);
         ClearTurnState();
+        ClearReady();
 
         foreach (PlayerController m in m_Members)
             if (m != null && m.isActiveAndEnabled) m.OnGamePlayStart();
@@ -570,7 +650,9 @@ public class PlayerParty : MonoBehaviour
         if (m_Marker == null) return;
 
         PlayerController active = ActiveMember;
-        bool show = active != null && active.isActiveAndEnabled && !active.IsDead &&
+        // Two-player modes label both robots with name tags instead (CoopQueueHUD).
+        bool show = !CoopSession.EachPlayerOwnsARobot &&
+                    active != null && active.isActiveAndEnabled && !active.IsDead &&
                     !active.IsPortalAnimating && !active.IsExecuting && !m_TeamWinInProgress &&
                     (DeviceInputProvider.Instance == null || DeviceInputProvider.Instance.IsEnabled);
 

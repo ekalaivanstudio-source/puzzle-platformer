@@ -155,6 +155,81 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
     public IReadOnlyList<ActionTypeEnum> GetSequence(int slot) =>
         slot >= 0 && slot < m_Slots.Count ? m_Slots[slot] : null;
 
+    /// <summary>Read-only view of one character's previous attempt.</summary>
+    public IReadOnlyList<ActionTypeEnum> GetPreviousSequence(int slot) =>
+        slot >= 0 && slot < m_PreviousSlots.Count ? m_PreviousSlots[slot] : null;
+
+    /// <summary>
+    /// Raised with the slot whenever one character's queue changes — through the slot-less
+    /// members (the active slot) or the per-slot ones below. <see cref="OnSequenceChanged"/>
+    /// still fires only for the active slot, which is all the single-queue HUD draws.
+    /// </summary>
+    public event Action<int> OnSlotChanged;
+
+    /// <summary>True when one character's queue is full.</summary>
+    public bool IsSlotFull(int slot) => GetSequenceLength(slot) >= m_MaxSequenceLength;
+
+    // ─── Per-slot editing (two-player modes) ─────────────────────────────────
+    // In local two-player and online play each person types for their own robot at the same
+    // time, so the queue is named explicitly instead of going through the active slot.
+
+    /// <summary>Appends an action to one character's queue. False when it is full.</summary>
+    public bool AddAction(int slot, ActionTypeEnum action)
+    {
+        if (slot < 0) return false;
+        EnsureSlots(slot + 1);
+        if (IsSlotFull(slot))
+        {
+            m_QueueFullFeel.Play(Vector3.zero);
+            return false;
+        }
+        m_Slots[slot].Add(action);
+        m_QueueFeel.Play(Vector3.zero);
+        RaiseSlotChanged(slot);
+        return true;
+    }
+
+    /// <summary>Removes the last action of one character's queue.</summary>
+    public bool RemoveLastAction(int slot)
+    {
+        if (GetSequenceLength(slot) == 0) return false;
+        m_Slots[slot].RemoveAt(m_Slots[slot].Count - 1);
+        m_QueueFeel.Play(Vector3.zero);
+        RaiseSlotChanged(slot);
+        return true;
+    }
+
+    /// <summary>Clears one character's queue.</summary>
+    public bool ClearSequence(int slot)
+    {
+        if (GetSequenceLength(slot) == 0) return false;
+        m_Slots[slot].Clear();
+        RaiseSlotChanged(slot);
+        return true;
+    }
+
+    /// <summary>Replaces one character's queue (online: the partner's queue as it arrives).</summary>
+    public void SetSequence(int slot, IReadOnlyList<ActionTypeEnum> actions)
+    {
+        if (slot < 0) return;
+        EnsureSlots(slot + 1);
+        List<ActionTypeEnum> list = m_Slots[slot];
+        bool same = actions != null && list.Count == actions.Count;
+        for (int i = 0; same && i < list.Count; i++) same = list[i] == actions[i];
+        if (same || (actions == null && list.Count == 0)) return;
+
+        list.Clear();
+        if (actions != null)
+            for (int i = 0; i < actions.Count && i < m_MaxSequenceLength; i++) list.Add(actions[i]);
+        RaiseSlotChanged(slot);
+    }
+
+    private void RaiseSlotChanged(int slot)
+    {
+        OnSlotChanged?.Invoke(slot);
+        if (slot == m_ActiveSlot) OnSequenceChanged?.Invoke();
+    }
+
     // â”€â”€â”€ Properties â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// <summary>Maximum allowed number of queued actions.</summary>
@@ -248,6 +323,7 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
         m_Sequence.Add(action);
         m_QueueFeel.Play(Vector3.zero);
         OnSequenceChanged?.Invoke();
+        OnSlotChanged?.Invoke(m_ActiveSlot);
         return true;
     }
 
@@ -258,6 +334,7 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
         m_Sequence.RemoveAt(m_Sequence.Count - 1);
         m_QueueFeel.Play(Vector3.zero);
         OnSequenceChanged?.Invoke();
+        OnSlotChanged?.Invoke(m_ActiveSlot);
     }
 
     /// <summary>Clears all queued actions.</summary>
@@ -266,6 +343,7 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
         if (IsEmpty) return;
         m_Sequence.Clear();
         OnSequenceChanged?.Invoke();
+        OnSlotChanged?.Invoke(m_ActiveSlot);
     }
 
     /// <summary>
@@ -291,6 +369,7 @@ public class SequenceManager : MonoBehaviour, ISequenceSource
             m_PreviousSlots[i].AddRange(m_Slots[i]);
             m_Slots[i].Clear();
             recorded = cleared = true;
+            OnSlotChanged?.Invoke(i);
         }
         if (recorded) OnPreviousSequenceChanged?.Invoke();
         if (cleared) OnSequenceChanged?.Invoke();

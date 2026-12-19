@@ -90,7 +90,14 @@ public class LaserShooter : MonoBehaviour
         int combinedMask = m_BlockingLayers | m_RedirectorLayer;
         RaycastHit2D hit = Physics2D.Raycast(origin, direction, m_MaxDistance, combinedMask);
 
-        Vector2 endPoint;
+        Vector2 endPoint = hit.collider != null ? hit.point : origin + direction * m_MaxDistance;
+
+        // Co-op: a laser-proof robot (ECHO) standing in the beam stops it with its body, so
+        // nothing behind it is hit and the beam goes no further down the redirector chain.
+        if (RobotAbility.ClipBeam(origin, ref endPoint))
+        {
+            hit = default;
+        }
 
         if (hit.collider != null)
         {
@@ -109,11 +116,6 @@ public class LaserShooter : MonoBehaviour
                 // Notify a laser-destructible push brick if the beam terminates on one.
                 hit.collider.GetComponentInParent<PushBrick>()?.OnLaserHit();
             }
-        }
-        else
-        {
-            // Nothing hit — draw to max range.
-            endPoint = origin + direction * m_MaxDistance;
         }
 
         // This object only owns the segment from its own position to the first hit.
